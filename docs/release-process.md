@@ -6,11 +6,11 @@ This document describes how AutoMorpheBuilder produces, tags, publishes, and pru
 
 The `morphe-build.yml` workflow runs on a daily cron (`15 5 * * *` UTC) and on `workflow_dispatch`. The full pipeline is:
 
-1. **`check-versions`** resolves the latest Morphe patches tags per app and the latest `morphe-desktop` CLI tag, then filters the build matrix by whether each app's expected release already exists.
-2. **`build`** (matrix per app, gated by the `signing` GitHub environment) downloads the APK, decodes `KEYSTORE_BASE64` straight to `tools/source.keystore`, then runs `morphe-desktop patch --keystore` which patches **and** signs the APK in one step. morphe-desktop auto-detects PKCS12 / JKS / BKS from file contents.
-3. **`create-release`** (also gated by the `signing` environment) downloads every signed APK artifact via `pattern: '*-v*'` + `merge-multiple: true`, publishes one GitHub Release per app, then prunes the oldest beyond `KEEP_COUNT`.
+1. **`check-versions`** resolves per-app patch tags and the CLI tag, then filters scheduled runs using complete assets and matching build-input provenance. Manual runs force rebuilding only when **force** is ticked.
+2. **`build`** (matrix per app, no signing secrets) downloads the APK and runs `morphe-desktop patch --unsigned`. `create-release` then signs each APK with `apksigner` before publishing.
+3. **`create-release`** (the only job gated by the `signing` environment) downloads unsigned APK artifacts via `pattern: '*-v*'` + `merge-multiple: true`, aligns when needed, signs and verifies every APK, publishes one GitHub Release per app, then prunes the oldest beyond `KEEP_COUNT`.
 
-There is no separate `sign` job anymore — morphe-desktop's `patch --keystore` makes it redundant. The previous `build` ↔ `sign` trust boundary has been dissolved; the build matrix entry that processes untrusted APK + patch input now holds the keystore. Mitigate by pinning `pin_patch_tag` and `pin_version` to known-good values.
+Signing runs in `create-release`, not in the build matrix: third-party patch code never runs in the job that holds the keystore. Any signing failure stops the job before publication. Use PKCS12 or JKS; convert an existing BKS keystore locally while preserving its private key and certificate rather than generating a new signing identity.
 
 See `docs/architecture.md` for the job graph and the signing model.
 
@@ -40,11 +40,11 @@ The `-v` infix in the APK filename is **required** — Obtainium filters use `^y
 
 ## Per-app release isolation
 
-Each app gets its own GitHub Release (and its own tag). The release contains **only** that app's patched APK. The `create_release.sh` step iterates over the downloaded artifacts and creates one release per `*-v*-v*` filename pattern; there is no "umbrella" release.
+Each app gets its own GitHub Release and tag, containing that app's patched APK, `SHA256SUMS` and `build-inputs.json`. `create_release.sh` iterates over the downloaded artifacts; there is no combined multi-app release. Failed apps are not published as successful builds, while successful matrix entries can still publish.
 
 ## Pruning (`KEEP_COUNT`)
 
-After publishing, `prune_old_releases.sh` caps each app's release history at `KEEP_COUNT` (default `2`). Older releases + their tags are deleted via `gh release delete --cleanup-tag`. The freshly-created/-updated release is always the newest of its app's set, so it survives the prune.
+After publishing, `prune_old_releases.sh` caps each app's release history at `KEEP_COUNT` (default `2`). Releases built longest ago + their tags are deleted via `gh release delete --cleanup-tag`. A rebuild of the same version replaces that release's files but keeps its first publish date, so "newest" means last built: the `build-inputs.json` upload time (else the newest file, else the publish date). The freshly-created/-updated release is therefore always the newest of its app's set, so it survives the prune.
 
 Override the count per workflow run by setting the `KEEP_COUNT` environment variable in the workflow file (default `2`). Failures on a single tag (race / already gone) are warnings only — the list call is the hard gate so the cleanup never silently skips.
 
@@ -68,20 +68,29 @@ A pinned version does **not** prevent pruning — a release tagged with a pinned
 
 ## Prerelease handling
 
-Morphe patches repos ship prerelease tags like `v1.24.0-dev.8`. GitHub Releases auto-detect a tag matching the SemVer prerelease convention (`-` followed by a dot-separated identifier) and mark the release as a prerelease automatically.
+Upstream patches may use prerelease tags such as `v1.24.0-dev.8`. The publisher calls `gh release create` without `--prerelease`; a `-dev` suffix in the per-app tag does not automatically set GitHub's prerelease flag. Inspect the release's actual flag rather than inferring it from the tag.
 
-If your Obtainium entry does not show prereleases, check the "Include prereleases" toggle in the Obtainium app config. Pruning treats prereleases the same as stable releases (oldest-first within the app's release set).
+If a release is marked as a prerelease, enable "Include prereleases" in Obtainium as needed. Pruning treats prereleases the same as stable releases (oldest-first within the app's release set).
 
 ## Build identity and forced rebuilds
 
 Scheduled builds skip an app only when the expected tag contains its APK,
 `SHA256SUMS`, and `build-inputs.json`, and the release notes contain a matching
-build-input fingerprint. The fingerprint includes the app configuration, patch
-Boolean selections, preferred architecture, CLI configuration/version, lockfile,
-tool pins, and pipeline source. Changing these inputs rebuilds an existing tag.
+build-input fingerprint. `build-inputs.json` records that fingerprint, the CLI
+version and the commit built from (`commit`, missing on older releases). The
+tag doesn't reliably point at that commit: a rebuild keeps the existing tag,
+and a new tag is made at the default branch's head. The fingerprint includes the app configuration, patch
+Boolean selections, preferred architecture, CLI configuration/version, dependency lockfile,
+output and validation source (including runtime JSON policies), the build workflow,
+the `morphe-desktop` and APKEditor pins, and `REBUILD_EPOCH` in
+`build-fingerprint.js`. Changing these inputs rebuilds an existing tag.
+CI/security-only workflows, tests, documentation helpers, and unrelated tool pins
+are excluded. The epoch remains a manual escape hatch for inputs not covered here.
 Older releases without provenance are rebuilt once.
 
-`workflow_dispatch` sets `FORCE_BUILD=true` and bypasses this comparison.
+`workflow_dispatch` sets `FORCE_BUILD=true` and bypasses this comparison only when its `force` box is ticked (it is unticked by default, so a manual run skips current releases like a scheduled one). Its `apps` box limits the run to the named apps, which build even if current.
+
+After a successful publish, `create-release` deletes the run's artifacts; the APKs live on the releases. After a failed publish they stay for **Re-run failed jobs**.
 Publication replaces the APK, checksum manifest, and provenance with `--clobber`.
 It removes the completion marker before replacement and restores it only after
 all uploads succeed. A partial publication is retried by the next scheduled run.
@@ -109,10 +118,10 @@ The next workflow run will rebuild and republish it (or skip it, if you have not
 
 ## Manual workflow run
 
-`Actions → Build Morphe-patched apps → Run workflow` starts a full pipeline run. There are no inputs — the run uses the current `config.json` and `patches.json` on `dev`.
+`Actions → Build Morphe-patched apps → Run workflow` starts a pipeline run using `config.json` and `patches.json` from the selected ref (normally `main`). The optional `apps` input selects apps by package id or short name; leave it empty to include all configured apps. The `force` checkbox defaults to disabled, so a manual run with `apps` empty skips apps whose release is current, like a scheduled run. Tick it to rebuild every app even if current; explicitly selected apps build even if current. A run limited to named apps is titled `Build only <apps>` in the run list.
 
 To trigger only the patch-toggles refresh (no APK build), use `Actions → Update patches.json from upstream repos → Run workflow`.
 
 ## Artifact retention
 
-Patched-APK build artifacts (`${{ matrix.name }}-v${{ version }}-${{ patches-tag }}`) use GitHub Actions' default 90-day retention. Releases themselves are persisted indefinitely until pruned by `prune_old_releases.sh`.
+Unsigned patched-APK build artifacts (`${{ matrix.name }}-v${{ version }}-${{ patches-tag }}`) have explicit three-day retention. Releases contain signed APKs and persist until pruned by `prune_old_releases.sh`.

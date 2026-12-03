@@ -152,6 +152,12 @@ describe('validateConfig — top-level shape', () => {
     ).toEqual([]);
   });
 
+  test('honor_patch_opt_ins must be a boolean', () => {
+    const errors = (value) => validateConfig({ ...validConfig(), honor_patch_opt_ins: value }).filter((i) => i.level === 'error').length;
+    expect(errors(true)).toBe(0);
+    expect(errors('yes')).toBeGreaterThan(0);
+  });
+
   test('auto_update_urls:42 is an error', () => {
     expect(
       validateConfig({ ...validConfig(), auto_update_urls: 42 })
@@ -242,6 +248,24 @@ describe('validateConfig — per-app entry', () => {
     expect(hasError(issues, 'package id "mimo"')).toBe(true);
   });
 
+  test('missing apkmirror_path is allowed', () => {
+    const app = validApp();
+    delete app.apkmirror_path;
+    const issues = validateConfig({
+      patch_repos: { 'com.getmimo': app },
+      cli: { repo: 'a/b', branch: 'main' },
+    });
+    expect(issues.some((i) => i.message.includes('apkmirror_path'))).toBe(false);
+  });
+
+  test('empty apkmirror_path is an error', () => {
+    const issues = validateConfig({
+      patch_repos: { 'com.getmimo': validApp({ apkmirror_path: '' }) },
+      cli: { repo: 'a/b', branch: 'main' },
+    });
+    expect(hasError(issues, 'apkmirror_path must be a non-empty string')).toBe(true);
+  });
+
   test('typo in apkmirror_path (extra slash) is an error', () => {
     const issues = validateConfig({
       patch_repos: { 'com.getmimo': validApp({ apkmirror_path: 'pub/with/extra/slashes' }) },
@@ -264,6 +288,16 @@ describe('validateConfig — per-app entry', () => {
       cli: { repo: 'a/b', branch: 'main' },
     });
     expect(hasError(issues, 'pin_version')).toBe(true);
+  });
+
+  test('min_sdk must be a positive whole API level', () => {
+    const run = (min_sdk) => validateConfig({
+      patch_repos: { 'com.getmimo': validApp({ min_sdk }) },
+      cli: { repo: 'a/b', branch: 'main' },
+    });
+    expect(hasError(run(30), 'min_sdk')).toBe(false);
+    expect(hasError(run(99), 'min_sdk')).toBe(false);
+    for (const bad of [0, -1, 30.5, '30', null, true, 100, 300]) expect(hasError(run(bad), 'min_sdk')).toBe(true);
   });
 
   test('pin_patch_tag without `v` prefix and digits is allowed', () => {
@@ -351,7 +385,8 @@ describe('regex sanity (PIN_VERSION_RE / PIN_TAG_RE / etc.)', () => {
     expect(PACKAGE_ID_RE.test('com.google.android.youtube ')).toBe(false); // trailing whitespace
     expect(PACKAGE_ID_RE.test('com')).toBe(false); // single segment, no dots
     expect(PACKAGE_ID_RE.test('1com.example')).toBe(false); // leading digit
-    expect(PACKAGE_ID_RE.test('com.Example.foo')).toBe(false); // uppercase mid-id
+    expect(PACKAGE_ID_RE.test('com.amazon.mShop.android.shopping')).toBe(true); // Android allows capitals
+    expect(PACKAGE_ID_RE.test('com..foo')).toBe(false); // empty segment
   });
 
   test('NAME_RE accepts typical names, rejects capitals/underscores', () => {
@@ -360,5 +395,22 @@ describe('regex sanity (PIN_VERSION_RE / PIN_TAG_RE / etc.)', () => {
     expect(NAME_RE.test('Mimo')).toBe(false);
     expect(NAME_RE.test('my_app')).toBe(false);
     expect(NAME_RE.test('-leading-hyphen')).toBe(false);
+  });
+});
+describe('patch source hosts', () => {
+  test('a gitlab:owner/project source validates cleanly', () => {
+    const issues = validateConfig(validConfig({ repo: 'gitlab:johninnld/nl-morphe-patches' }));
+    expect(issues.filter((i) => i.level === 'error')).toEqual([]);
+  });
+  test('existing GitHub entries are unaffected', () => {
+    expect(validateConfig(validConfig()).filter((i) => i.level === 'error')).toEqual([]);
+  });
+  test.each([
+    ['codeberg:owner/repo', 'Unsupported patch source host "codeberg"'],
+    ['gitlab:group/sub/project', 'repo must be'],
+    ['gitlab:owner', 'repo must be'],
+    ['https://gitlab.com/owner/project', 'repo must be'],
+  ])('%s is an error, not a silent pass', (repo, substring) => {
+    expect(hasError(validateConfig(validConfig({ repo })), substring)).toBe(true);
   });
 });

@@ -15,6 +15,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
+// Bundles can list more than Node's default 1 MB of entry names.
+const LIST_BUFFER = 64 * 1024 * 1024;
+
 // Canonical candidate-based ranking API (from src/apk/rank-candidates.js).
 // `findPackageCandidate` and `bestRankedApkInDir` now build candidate
 // objects (via `createCandidate` from src/apk/candidate.js) from the
@@ -41,10 +44,12 @@ const { createCandidate } = require('../../src/apk/candidate');
  * even though the bundle's inner base.apk / split_config.*.apk files
  * DO contain the right ABIs and would merge into a universal APK.
  */
-function detectApkShape(filePath) {
+function detectApkShape(filePath, { timeoutMs } = {}) {
   try {
     const out = execFileSync('unzip', ['-Z1', filePath], {
+      timeout: timeoutMs?.(),
       encoding: 'utf8',
+      maxBuffer: LIST_BUFFER,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const lines = out.split('\n');
@@ -159,11 +164,29 @@ function findCachedApk(apksDir, targetVersion) {
       continue;
     }
     for (const entry of entries) {
-      const ver = extractVersionFromString(entry);
-      if (ver === targetVersion) return path.join(apksDir, entry);
+      if (namesVersion(entry.slice(0, -(ext.length + 1)), targetVersion)) return path.join(apksDir, entry);
     }
   }
   return null;
+}
+
+/**
+ * True if a file name (without extension) is for targetVersion. A version
+ * with a label such as `12.19.1-release.0` matches when it appears whole in
+ * the name: `12.19.1-release.0.apk`, `<package>_12.19.1-release.0_goopdl.apkm`,
+ * or an APKMirror name with more after it. extractVersionFromString keeps
+ * only `12.19.1`, so such a file was never found. Other versions compare by
+ * their X.Y.Z as before.
+ */
+function namesVersion(stem, targetVersion) {
+  if (!targetVersion) return false;
+  const part = /[0-9A-Za-z.]/;
+  for (let at = stem.indexOf(targetVersion); at !== -1; at = stem.indexOf(targetVersion, at + 1)) {
+    const before = stem.charAt(at - 1);
+    const after = stem.charAt(at + targetVersion.length);
+    if (!part.test(before) && !part.test(after)) return true;
+  }
+  return extractVersionFromString(stem) === targetVersion;
 }
 
 /**
@@ -253,7 +276,7 @@ function bestRankedApkInDir(dir) {
  */
 function apkHasDex(apk) {
   try {
-    const out = execFileSync('unzip', ['-Z1', apk], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = execFileSync('unzip', ['-Z1', apk], { encoding: 'utf8', maxBuffer: LIST_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] });
     return /^classes(?:\d+)?\.dex$/m.test(out);
   } catch {
     return false;
@@ -270,11 +293,11 @@ function apkHasDex(apk) {
  * If `arch` is empty/falsy the function returns true (no ABI filter).
  * The arch string is regex-escaped so values like "arm64-v8a" are safe.
  */
-function apkHasNativeLibsForArch(apk, arch) {
+function apkHasNativeLibsForArch(apk, arch, { timeoutMs } = {}) {
   if (!arch) return true;
   const safe = String(arch).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   try {
-    const out = execFileSync('unzip', ['-Z1', apk], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = execFileSync('unzip', ['-Z1', apk], { timeout: timeoutMs?.(), encoding: 'utf8', maxBuffer: LIST_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] });
     return new RegExp(`^lib/${safe}/[^/]+\\.so$`, 'm').test(out);
   } catch {
     return false;
@@ -334,9 +357,9 @@ function findBundleInDir(dir) {
  * @returns {string[]} Sorted ABI directory names (e.g. ['arm64-v8a',
  *                    'armeabi-v7a', 'x86_64']). May be empty.
  */
-function listApkAbis(apk) {
+function listApkAbis(apk, { timeoutMs } = {}) {
   try {
-    const out = execFileSync('unzip', ['-Z1', apk], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = execFileSync('unzip', ['-Z1', apk], { timeout: timeoutMs?.(), encoding: 'utf8', maxBuffer: LIST_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] });
     const abis = new Set();
     for (const line of out.split('\n')) {
       const m = line.match(/^lib\/([^/]+)\//);

@@ -10,7 +10,6 @@ set -Eeuo pipefail
 
 APKS_DIR="${APKS_DIR:-./apks}"
 CLI_VERSION="${CLI_VERSION:-}"
-CLI_BRANCH="${CLI_BRANCH:-main}"
 _default_repo_versions='{}'
 REPO_VERSIONS="${REPO_VERSIONS:-$_default_repo_versions}"
 
@@ -52,7 +51,13 @@ FINGERPRINTS="$(node "$(dirname "$0")/../build-fingerprint.js")"
 
 # --- publish each app's release -------------------------------------------
 
+# Each app publishes in its own subshell, so one failed upload doesn't stop
+# the apps after it. The script still exits non-zero at the end.
+FAILED_APPS=()
 for app_name in "${APPS[@]}"; do
+  set +e
+  (
+  set -e
   read -r -a apk_files <<<"${APP_APKS[$app_name]}"
   first_apk="${apk_files[0]}"
   apk_basename="$(basename "$first_apk" .apk)"
@@ -61,11 +66,16 @@ for app_name in "${APPS[@]}"; do
 
   TAG="${app_name}-${version_str}"
   TITLE="${app_name} ${version_str}"
+  INSTALLS_AS=""
+  if [ -s "${first_apk%.apk}.package" ]; then
+    INSTALLS_AS="$(head -n1 "${first_apk%.apk}.package" | tr -cd 'A-Za-z0-9._')"
+  fi
 
   RELEASE_NOTES="$(printf '%s\n\n' \
     "${TITLE}" \
     "**CLI version:** ${CLI_VERSION}" \
     "**Base + patches:** ${version_str}" \
+    ${INSTALLS_AS:+"**Installs as:** \`${INSTALLS_AS}\`"} \
     "" \
     "**Patch repo versions:**" \
     "${PATCHES_SUMMARY}" \
@@ -149,9 +159,24 @@ for app_name in "${APPS[@]}"; do
   fi
 
   provenance="$APKS_DIR/build-inputs.json"
-  jq -n --arg fingerprint "$digest" --arg cli "$CLI_VERSION" --arg tag "$TAG" \
-    '{fingerprint: $fingerprint, cliVersion: $cli, releaseTag: $tag}' > "$provenance"
+  # The commit built from. The tag doesn't reliably point at it: a rebuild
+  # keeps the existing tag, and a new tag is made at the default branch's head.
+  jq -n --arg fingerprint "$digest" --arg cli "$CLI_VERSION" --arg tag "$TAG" --arg commit "${GITHUB_SHA:-}" \
+    '{fingerprint: $fingerprint, cliVersion: $cli, releaseTag: $tag}
+     + (if $commit == "" then {} else {commit: $commit} end)' > "$provenance"
   with_retry 5 3 gh release upload "$TAG" "$provenance" --clobber
   gh release edit "$TAG" --title "$TITLE" --notes "$RELEASE_NOTES"
   log "::notice::Published release: ${TAG}"
+  )
+  app_status=$?
+  set -e
+  if [ "$app_status" -ne 0 ]; then
+    FAILED_APPS+=("$app_name")
+    log_error "Publishing $app_name failed; carrying on with the remaining apps."
+  fi
 done
+
+if [ "${#FAILED_APPS[@]}" -gt 0 ]; then
+  log_error "Not published: ${FAILED_APPS[*]}. Use 'Re-run failed jobs' to try again."
+  exit 1
+fi

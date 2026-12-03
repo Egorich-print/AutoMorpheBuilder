@@ -57,6 +57,22 @@ resolve_release_tag() {
   local branch="$2"
   local stable_tag selected_tag
 
+  # Non-GitHub patch sources (e.g. "gitlab:owner/project") resolve through
+  # patch-source-runtime.js, which reads the forge's own registry and is unit
+  # tested without network. `gh` cannot address them at all.
+  if [ "$(node "$(dirname "${BASH_SOURCE[0]}")/../patch-source-runtime.js" host "$repo")" != "github" ]; then
+    selected_tag="$(node "$(dirname "${BASH_SOURCE[0]}")/../patch-source-runtime.js" tag "$repo" "$branch" | tr -d '\r\n')" || {
+      log_error "Could not resolve patches tag for ${repo} (branch=${branch})."
+      exit 1
+    }
+    if [ -z "$selected_tag" ]; then
+      log_error "Could not resolve patches tag for ${repo} (branch=${branch})."
+      exit 1
+    fi
+    echo "$selected_tag"
+    return 0
+  fi
+
   # Prefer the latest non-prerelease release (gh release view's default).
   # Fall back to the latest release of any kind if the repo only ships
   # pre-releases/drafts (e.g. an in-progress dev tag) so the build can
@@ -74,7 +90,11 @@ resolve_release_tag() {
   if [ "$branch" = "main" ]; then
     selected_tag="$stable_tag"
   else
-    selected_tag="$(
+    # An API error must not look like "no releases": that would quietly build
+    # the wrong patches. Retry, then stop.
+    local attempt listed=false
+    for attempt in 1 2 3; do
+      if selected_tag="$(
       gh api "repos/${repo}/releases?per_page=100" --jq '
         [ .[]
           | select(
@@ -86,8 +106,18 @@ resolve_release_tag() {
               )
             )
         ][0].tag_name // empty
-      ' || true
-    )"
+      '
+      )"; then
+        listed=true
+        break
+      fi
+      log_warn "Listing releases for ${repo} failed (attempt ${attempt}/3)."
+      sleep 3
+    done
+    if [ "$listed" != "true" ]; then
+      log_error "Could not list releases for ${repo}; not falling back to another tag."
+      exit 1
+    fi
     if [ -z "$selected_tag" ]; then
       log_warn "No dev-style release found for ${repo}; falling back to latest."
       selected_tag="$stable_tag"

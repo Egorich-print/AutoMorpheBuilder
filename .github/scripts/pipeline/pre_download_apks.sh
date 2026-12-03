@@ -3,6 +3,8 @@
 # Reuse supported-versions.json from the compatibility probe. Pins stay exact.
 # Download failures are warnings here; the matrix retries and validates the
 # final APK. SKIP_LIST omits apps with complete matching releases.
+# Each downloader is bounded by PRE_DOWNLOAD_TIMEOUT_SECONDS (default 480) so one
+# hung source cannot hold the whole check-versions job until its own time limit.
 
 set -Eeuo pipefail
 
@@ -16,16 +18,31 @@ RESULTS_DIR="${RESULTS_DIR:-${RUNNER_TEMP:-/tmp}/download_results}"
 _default_repo_versions='{}'
 REPO_VERSIONS="${REPO_VERSIONS:-$_default_repo_versions}"
 SKIP_LIST="${SKIP_LIST:-[]}"
+PRE_DOWNLOAD_TIMEOUT_SECONDS="${PRE_DOWNLOAD_TIMEOUT_SECONDS:-480}"
 
 mkdir -p "$APK_DIR" "$RESULTS_DIR"
+
+# All child downloaders share one job-local APKMirror origin gate.
+APKMIRROR_PACING_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/amb-apkmirror.XXXXXX")"
+export APKMIRROR_PACING_DIR
+trap 'rm -rf -- "$APKMIRROR_PACING_DIR"' EXIT
+
 
 # Clean any prior results so we don't accidentally merge stale entries.
 rm -f "$RESULTS_DIR"/*.txt "$RESULTS_DIR"/*.failed 2>/dev/null || true
 
 resolve_version_for() {
   local pkg="$1"
-  local pin
+  local pin slug repo generated_versions
+  slug="$(node "$(dirname "$0")/../build-plan.js" | jq -r --arg pkg "$pkg" '.[] | select(.appId == $pkg) | .patchSlug')"
+  repo="$(app_config "$pkg" '.repo')"
   pin="$(pinned_version "$pkg")"
+  if [ -f "$TOOLS_DIR/${slug}.metadata.json" ] && jq -e '.generated == true' "$TOOLS_DIR/${slug}.metadata.json" >/dev/null; then
+    generated_versions="$(APP_ID="$pkg" PATCH_REPO="$repo" PATCH_SLUG="$slug" PINNED_VERSION="$pin" \
+      node "$(dirname "$0")/../patch-metadata-runtime.js" versions)" || return 1
+    printf '%s\n' "$generated_versions" | head -n1
+    return 0
+  fi
   if [ -n "$pin" ] && [ "$pin" != "null" ]; then
     log "  [$pkg] using pinned version $pin"
     printf '%s' "$pin"
@@ -37,30 +54,17 @@ resolve_version_for() {
   if [ -n "$resolved" ]; then printf '%s' "$resolved"; return 0; fi
 
   # Resolve the patch repo for this app and find its .mpp file.
-  local slug mpp
-  slug="$(node "$(dirname "$0")/../build-plan.js" | jq -r --arg pkg "$pkg" '.[] | select(.appId == $pkg) | .patchSlug')"
+  local mpp
   mpp="$TOOLS_DIR/${slug}.mpp"
   if [ ! -f "$mpp" ] || [ ! -f "$TOOLS_DIR/morphe-desktop.jar" ]; then
     log_warn "  [$pkg] no .mpp or morphe-desktop.jar; cannot resolve version"
     return 1
   fi
 
-  # Pass the per-app .mpp directly to morphe-desktop. The previous code
-  # copied all per-app .mpp files to a single shared $TOOLS_DIR/patches.mpp
-  # and ran the java call against that — but `download_for()` runs in
-  # parallel for every app, so a copy from a later app would overwrite
-  # the .mpp an earlier app's java call was still reading. Sofascore was
-  # failing "could not determine version" because the in-flight copy had
-  # been replaced with MorpheApp-morphe-patches.mpp (which doesn't list
-  # com.sofascore.results) by the time its java call ran.
   local versions version
-  # Sort the version list descending (numeric-aware) before picking head —
-  # the CLI does not guarantee "latest first" (e.g. Twitch's RookieEnough/
-  # De-Vanced mpp prints 16.9.1 before 25.3.0). The regex accepts 2+
-  # segment versions so 24.3 (nzb360), 25.3.0 (Twitch), 26.07.27 (Sofascore)
-  # all match.
-  versions="$(java -jar "$TOOLS_DIR/morphe-desktop.jar" list-versions -f "$pkg" --patches="$mpp" 2>/dev/null || true)"
-  version="$(printf '%s\n' "$versions" | grep -oE '[0-9]+(\.[0-9]+)+' | sort -Vr | head -n1 || true)"
+  versions="$(APP_ID="$pkg" PATCH_REPO="$repo" PATCH_SLUG="$slug" PINNED_VERSION="$pin" \
+    node "$(dirname "$0")/../patch-metadata-runtime.js" versions)" || return 1
+  version="$(printf '%s\n' "$versions" | head -n1)"
   if [ -z "$version" ]; then
     log_warn "  [$pkg] could not determine version"
     return 1
@@ -78,7 +82,7 @@ download_for() {
   local APK_DIR="${APK_DIR}/${pkg}"
   mkdir -p "$APK_DIR"
   log "  [$pkg] downloading v${version}..."
-  local result err stderr_log
+  local result err stderr_log rc=0 failed_reason=download
   stderr_log="$(mktemp)"
   # Single-quoted trap so $stderr_log is re-evaluated when the trap
   # fires (on RETURN) — that way the second node invocation below,
@@ -93,13 +97,29 @@ download_for() {
   # the cause was missing APKMirror API credentials, a Cloudflare
   # block on the Playwright path, an APKPure rate-limit, or something
   # else entirely.
-  result="$(node "$(dirname "$0")/../unified-downloader.js" "$pkg" "$version" "$APK_DIR" 2>"$stderr_log" || true)"
+  # timeout exits 124, or 137 if it had to SIGKILL the downloader.
+  result="$(timeout --kill-after=30 "$PRE_DOWNLOAD_TIMEOUT_SECONDS" \
+    node "$(dirname "$0")/../unified-downloader.js" "$pkg" "$version" "$APK_DIR" 2>"$stderr_log")" || rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    failed_reason=timeout
+    log_warn "  [$pkg] unified-downloader timed out after ${PRE_DOWNLOAD_TIMEOUT_SECONDS}s; the build job downloads it again"
+    result=''
+    # A killed download skips its own cleanup and can leave a truncated APK
+    # that would be uploaded and picked up by the build job's cache lookup.
+    rm -rf -- "${APK_DIR:?}"/*
+  fi
   if printf '%s' "$result" | jq -e '.success' >/dev/null 2>&1; then
     local url
     url="$(printf '%s' "$result" | jq -r '.url // empty')"
     if [ -n "$url" ] && [ "$url" != "null" ]; then
       printf '%s:%s:%s\n' "$pkg" "$version" "$url" > "$RESULTS_DIR/${pkg}.txt"
       return 0
+    fi
+    # Google Play returns a local artifact, not a reusable public URL.
+    if printf '%s' "$result" | jq -e '.source == "goopdl" and (.file | type == "string")' >/dev/null 2>&1; then
+      local artifact
+      artifact="$(printf '%s' "$result" | jq -r '.file')"
+      if [ -f "$artifact" ]; then return 0; fi
     fi
   fi
   log_warn "  [$pkg] unified-downloader failed for v${version}"
@@ -116,13 +136,13 @@ download_for() {
   if [ -s "$stderr_log" ]; then
     log_warn "  [$pkg]   stderr:"
     sed 's/^/    /' "$stderr_log" \
-      | grep -E '^\s+\[(apkeep-resolve|apkmirror-api-resolve|apkmirror-resolve|parallel-resolve|apkeep|apkmirror-api|apkmirror-pw|apkmirror|download)\] ' \
+      | grep -E '^\s+\[(apkeep-resolve|apkmirror-api-resolve|apkmirror-resolve|parallel-resolve|apkeep|apkmirror-api|apkmirror-pw|apkmirror|download|min-sdk)\] ' \
       | while IFS= read -r line; do
           log_warn "  [$pkg]   ${line}"
         done
   fi
 
-  echo "FAILED:download" > "$RESULTS_DIR/${pkg}.failed"
+  echo "FAILED:${failed_reason}" > "$RESULTS_DIR/${pkg}.failed"
   return 0
 }
 
@@ -139,6 +159,13 @@ if [ "$SKIP_LIST" != "[]" ] && [ -n "$SKIP_LIST" ]; then
     SKIPPED["$pkg"]=1
   done < <(jq -r '.[]' <<<"$SKIP_LIST")
 fi
+# Apps the compat probe dropped are not in the build matrix either.
+if [ -s "$TOOLS_DIR/compat-failed.json" ]; then
+  while IFS= read -r pkg; do
+    [ -n "$pkg" ] || continue
+    SKIPPED["$pkg"]=1
+  done < <(jq -r '.[]?' "$TOOLS_DIR/compat-failed.json")
+fi
 
 # Apps excluded upstream (unusable patch repo) are not in the build
 # matrix and have no .mpp on disk — do not spend a download attempt on
@@ -154,7 +181,7 @@ fi
 buildable=()
 while IFS= read -r pkg; do
   if [ -n "${SKIPPED[$pkg]:-}" ]; then
-    log "  [$pkg] in skip-list; not pre-downloading."
+    log "  [$pkg] in skip-list or dropped by the compat probe; not pre-downloading."
     continue
   fi
   buildable+=("$pkg")

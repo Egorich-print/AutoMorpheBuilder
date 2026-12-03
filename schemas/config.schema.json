@@ -16,11 +16,15 @@
       "type": "boolean",
       "description": "When true, pre_download_apks.sh writes resolved URLs back into download_urls."
     },
+    "honor_patch_opt_ins": {
+      "type": "boolean",
+      "description": "When true, patches set true in patches.json are enabled even if off by default in structured patch lists."
+    },
     "patch_repos": {
       "type": "object",
       "minProperties": 1,
       "propertyNames": {
-        "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+        "pattern": "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$",
         "description": "Android package id, e.g. com.google.android.youtube."
       },
       "additionalProperties": { "$ref": "#/$defs/app" }
@@ -58,7 +62,7 @@
     "app": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "repo", "branch", "apkmirror_path"],
+      "required": ["name", "repo", "branch"],
       "properties": {
         "name": {
           "type": "string",
@@ -67,8 +71,8 @@
         },
         "repo": {
           "type": "string",
-          "pattern": "^[^/\\s]+/[^/\\s]+$",
-          "description": "owner/repo slug for the patch repo on GitHub."
+          "pattern": "^(gitlab:)?[^/\\s:]+/[^/\\s]+$",
+          "description": "Patch source. A bare owner/repo slug is a GitHub repository (unchanged default); a gitlab:owner/project prefix selects a top-level gitlab.com project, whose patches-*.mpp is resolved and SHA-256-verified through the generic package registry. Subgroup paths and self-hosted GitLab instances are rejected."
         },
         "branch": {
           "type": "string",
@@ -78,7 +82,7 @@
         "apkmirror_path": {
           "type": "string",
           "pattern": "^[^/\\s]+/[^/\\s]+$",
-          "description": "APKMirror publisher/package slug (single slash, no whitespace)."
+          "description": "Optional. APKMirror publisher/package slug (single slash, no whitespace). Without it the APKMirror sources are skipped."
         },
         "pin_version": {
           "type": "string",
@@ -89,6 +93,33 @@
           "type": "string",
           "pattern": "^v?\\d+(\\.\\d+)+([-.+][\\w.-]+)?$",
           "description": "Optional. Patch-tag pin (e.g. 'v1.18.3' or 'v1.24.0-dev.8')."
+        },
+        "min_sdk": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 99,
+          "description": "Optional. Lowest Android API level (e.g. 30 for Android 11) the patches support. A downloaded APK whose own minSdkVersion is lower is discarded and the next source or APKPure variant is tried; if every download is too old the build fails with a \"Wrong build\" message. The patch list's own minSdk is not used (it may not describe the APK's minSdkVersion). Changing this rebuilds only this app."
+        },
+        "extra_patches": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[^/\\s:]+/[^/\\s]+$" },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "description": "Optional. Named patches from other GitHub patch sources, applied in addition to the app's own: { \"owner/repo\": [\"Patch name\", ...] }. Each source's latest release is used (one release per run, shared by all apps) and SHA-256-verified like other patches bundles. Changing this rebuilds only this app; a new release of an extra source alone does not. GitLab sources are not supported here."
+        },
+        "patch_options": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[^\\u0000]+$" },
+          "additionalProperties": {
+            "type": "object",
+            "minProperties": 1,
+            "propertyNames": { "pattern": "^[^\\s=\\u0000]+$" },
+            "additionalProperties": { "anyOf": [{ "type": "string", "pattern": "^[^\\u0000]*$" }, { "type": "boolean" }, { "type": "number" }] }
+          },
+          "description": "Optional. Values for patches that take settings, for patches in the app's own repo: { \"Patch name\": { \"key\": value } }. Each is passed as -Okey=value after the patch's -e. Settings never change which patches run. Changing this rebuilds only this app."
         },
         "display_name": {
           "type": "string",

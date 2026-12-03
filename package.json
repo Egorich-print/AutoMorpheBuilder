@@ -44,18 +44,19 @@
   },
   "dependencies": {
     "cheerio": "^1.0.0",
-    "playwright": "^1.62.0"
+    "playwright": "^1.65.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.0",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
-    "eslint": "^10.13.0",
+    "eslint": "^10.15.0",
     "jest": "^30.5.2"
   },
   "overrides": {
     "brace-expansion": "^5.0.12",
-    "minimatch": "^10.2.6",
+    "minimatch": "^11.0.8",
+    "glob": "^14.0.6",
     "js-yaml": "^5.2.3",
     "undici": "^7.29.1"
   }

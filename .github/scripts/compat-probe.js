@@ -44,6 +44,8 @@
 
 const { patchTag, patchSlug, supportedVersions } = require('./build-plan');
 const fs = require('node:fs');
+const { generatedVersions, atomicWrite } = require('./patch-metadata');
+const { readGenerated, readSelections } = require('./patch-metadata-runtime');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
@@ -102,7 +104,7 @@ function classifyStderr(stderr) {
  * pass a stub. The 30s timeout matches the user's worst-case cold-start
  * for a fresh `morphe-desktop.jar` (mostly JVM warmup).
  */
-async function probe({ config, repoVersions, toolsDir = './tools', execImpl = execFileAsync, excludedApps = [] }) {
+async function probe({ config, repoVersions, toolsDir = './tools', execImpl = execFileAsync, selections = {}, excludedApps = [] }) {
   const rows = [];
 
   if (!config || !config.patch_repos || typeof config.patch_repos !== 'object') {
@@ -113,6 +115,11 @@ async function probe({ config, repoVersions, toolsDir = './tools', execImpl = ex
     return rows;
   }
 
+  // Apps already excluded because their patch repo is unusable have no
+  // .mpp on disk. Probing them would report a false NO_MPP failure and
+  // keep the whole run red after the build already shipped the rest.
+  const excluded = new Set(excludedApps);
+
   const jarPath = path.join(toolsDir, 'morphe-desktop.jar');
   const jarExists = fs.existsSync(jarPath);
   if (!jarExists) {
@@ -122,12 +129,6 @@ async function probe({ config, repoVersions, toolsDir = './tools', execImpl = ex
     });
     return rows;
   }
-
-  // Apps excluded upstream have no .mpp on disk (the download step
-  // skipped their repo too), so probing them would only report a
-  // missing file. Skip them — the exclusion is already reported by
-  // check-versions and preflight.
-  const excluded = new Set(excludedApps);
 
   for (const [appId, entry] of Object.entries(config.patch_repos)) {
     if (excluded.has(appId)) continue;
@@ -167,12 +168,15 @@ async function probe({ config, repoVersions, toolsDir = './tools', execImpl = ex
       // the patches loaded cleanly. Anything we want to flag is in
       // stderr.
       const stderr = (out && out.stderr) || '';
+      const generated = readGenerated(toolsDir, patchSlug(appId, entry, repoVersions));
+      const versions = generated ? generatedVersions(generated, appId, selections[repo]?.[appId] || {}, entry.pin_version || '') : supportedVersions(out?.stdout || '');
+      if (generated && !versions.length) throw new Error(`No compatible version for enabled patches of ${appId}; unrestricted patches require pin_version`);
       rows.push({
         appId,
         repo,
         tag,
         status: classifyStderr(stderr) ? 'STDOUT_ERROR' : 'OK',
-        versions: supportedVersions(out?.stdout || ''),
+        versions,
         symbol: null,
         error: classifyStderr(stderr) ? stderr.trim().split('\n').slice(0, 3).join(' | ') : null,
       });
@@ -207,6 +211,18 @@ async function probe({ config, repoVersions, toolsDir = './tools', execImpl = ex
 }
 
 /**
+ * Decide what a probe result means for the run. Pure. A failing app is dropped
+ * so the others still build; the run stops only when the problem isn't
+ * confined to some apps: a config-level error, or no app passing at all.
+ */
+function probeOutcome(rows) {
+  const appRows = rows.filter((r) => r.appId !== null);
+  const ok = appRows.filter((r) => r.status === 'OK');
+  const failed = appRows.filter((r) => r.status !== 'OK').map((r) => r.appId);
+  return { ok, failed, proceed: appRows.length === rows.length && (failed.length === 0 || ok.length > 0) };
+}
+
+/**
  * Render rows as a markdown table for $GITHUB_STEP_SUMMARY. Pure.
  */
 function renderTable(rows) {
@@ -234,18 +250,10 @@ if (require.main === module) {
   const repoVersionsJson = process.env.REPO_VERSIONS || '{}';
   const summaryPath = process.env.GITHUB_STEP_SUMMARY || '';
   const toolsDir = process.env.TOOLS_DIR || './tools';
-  let excludedApps = [];
-  if (process.env.EXCLUDED_APPS) {
-    try {
-      excludedApps = JSON.parse(process.env.EXCLUDED_APPS);
-    } catch (e) {
-      console.error(`::error::EXCLUDED_APPS env is not valid JSON: ${e.message}`);
-      process.exit(1);
-    }
-  }
 
   let config;
   let repoVersions;
+  let excludedApps = [];
   try {
     config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
   } catch (e) {
@@ -258,8 +266,16 @@ if (require.main === module) {
     console.error(`::error::REPO_VERSIONS env is not valid JSON: ${e.message}`);
     process.exit(1);
   }
+  if (process.env.EXCLUDED_APPS) {
+    try {
+      excludedApps = JSON.parse(process.env.EXCLUDED_APPS);
+    } catch (e) {
+      console.error(`::error::EXCLUDED_APPS env is not valid JSON: ${e.message}`);
+      process.exit(1);
+    }
+  }
 
-  probe({ config, repoVersions, toolsDir, excludedApps }).then((rows) => {
+  probe({ config, repoVersions, toolsDir, selections: readSelections(), excludedApps }).then((rows) => {
     let errors = 0;
     for (const r of rows) {
       if (r.appId === null) {
@@ -282,6 +298,7 @@ if (require.main === module) {
       }
     }
 
+    const outcome = probeOutcome(rows);
     if (errors > 0) {
       const apiMismatch = rows.filter((r) => r.status === 'API_MISMATCH');
       if (apiMismatch.length > 0) {
@@ -299,9 +316,11 @@ if (require.main === module) {
           `(e.g. pin_patch_tag: "<older tag>").`,
         );
       }
-      process.exit(1);
+      if (!outcome.proceed) process.exit(1);
+      console.error(`::error::Dropping ${outcome.failed.join(', ')} from this run; the other apps will still build and the run will end as failed.`);
     }
-    fs.writeFileSync(path.join(toolsDir, 'supported-versions.json'), JSON.stringify(Object.fromEntries(rows.map((r) => [r.appId, r.versions || []]))));
+    atomicWrite(path.join(toolsDir, 'supported-versions.json'), JSON.stringify(Object.fromEntries(outcome.ok.map((r) => [r.appId, r.versions || []]))));
+    atomicWrite(path.join(toolsDir, 'compat-failed.json'), JSON.stringify(outcome.failed));
     process.exit(0);
   }).catch((e) => {
     console.error(`::error::probe threw: ${e.stack || e.message}`);
@@ -311,6 +330,7 @@ if (require.main === module) {
 
 module.exports = {
   probe,
+  probeOutcome,
   classifyStderr,
   renderTable,
   API_MISSING_PATTERNS,

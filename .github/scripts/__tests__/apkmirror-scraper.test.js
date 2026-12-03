@@ -1,5 +1,6 @@
-// .github/scripts/__tests__/apkmirror-scraper.test.js
 'use strict';
+jest.mock('../apkmirror-pacing', () => ({ withApkmirrorPacing: jest.fn(fn => fn({ cooldown: jest.fn() })) }));
+// .github/scripts/__tests__/apkmirror-scraper.test.js
 
 // We'll import helpers once they're exported from unified-downloader.js
 const {
@@ -302,6 +303,146 @@ describe('resolveApkmirrorReleaseSlug', () => {
     );
   });
 
+  // /all-versions/ lists only the newest releases. LinkedIn 4.1.1261 had
+  // dropped off it, and its release pages are named
+  // `linkedin-community-network-<ver>-release`, not after the path's last
+  // part, so the path-slug fallback 404'd.
+  test('infers the release name from listed releases when the version is not listed', async () => {
+    const p = 'linkedin/linkedin-linkedin';
+    const html = `
+      <html><body>
+        <a class="fontBlack" href="/apk/${p}/linkedin-community-network-4-1-1271-release/">4.1.1271</a>
+        <a class="fontBlack" href="/apk/${p}/linkedin-community-network-4-1-1269-release/">4.1.1269</a>
+      </body></html>
+    `;
+    const fetchImpl = jest.fn(() =>
+      Promise.resolve({ ok: true, text: () => Promise.resolve(html) })
+    );
+
+    const url = await resolveApkmirrorReleaseSlug(p, '4.1.1261', { fetchImpl });
+
+    expect(url).toBe(
+      `https://www.apkmirror.com/apk/${p}/linkedin-community-network-4-1-1261-release/`
+    );
+  });
+
+  test('retains the legacy release URL when an inferred rename returns 404', async () => {
+    const path = 'example/old-app-name';
+    const listUrl = `https://www.apkmirror.com/apk/${path}/all-versions/`;
+    const inferredUrl = `https://www.apkmirror.com/apk/${path}/new-app-name-1-0-0-release/`;
+    const legacyUrl = `https://www.apkmirror.com/apk/${path}/old-app-name-1-0-0-release/`;
+    const html = `<a href="/apk/${path}/new-app-name-2-0-0-release/">2.0.0</a>`;
+    const fetchImpl = jest.fn(async (url) => {
+      if (url === listUrl) return { ok: true, text: async () => html };
+      if (url === inferredUrl) return { ok: false, status: 404 };
+      if (url === legacyUrl) return { ok: true, status: 200 };
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const url = await resolveApkmirrorReleaseSlug(path, '1.0.0', { fetchImpl });
+
+    expect(url).toBe(legacyUrl);
+    expect((await fetchImpl(url)).ok).toBe(true);
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([listUrl, inferredUrl, legacyUrl]);
+  });
+
+  test('retains the legacy candidate when the real curl status parser reports inferred 404', async () => {
+    const path = 'example/old-app-name';
+    const html = `<a href="/apk/${path}/new-app-name-2-0-0-release/">2.0.0</a>`;
+    const execAsync = jest.fn()
+      .mockResolvedValueOnce({ stdout: `${html}\n200` })
+      .mockResolvedValueOnce({ stdout: 'Not found\n404' });
+    const promisify = jest.spyOn(require('node:util'), 'promisify').mockReturnValue(execAsync);
+    try {
+      await expect(resolveApkmirrorReleaseSlug(path, '1.0.0')).resolves.toBe(
+        `https://www.apkmirror.com/apk/${path}/old-app-name-1-0-0-release/`
+      );
+      expect(execAsync).toHaveBeenCalledTimes(2);
+    } finally {
+      promisify.mockRestore();
+    }
+  });
+
+  test('retains the legacy release URL after a browser-confirmed inferred 404', async () => {
+    const path = 'example/old-app-name';
+    const inferredUrl = `https://www.apkmirror.com/apk/${path}/new-app-name-1-0-0-release/`;
+    const page = {
+      goto: jest.fn(async (url) => ({ status: () => url === inferredUrl ? 404 : 200 })),
+      waitForTimeout: jest.fn().mockResolvedValue(),
+      title: jest.fn().mockResolvedValue('APKMirror'),
+      content: jest.fn().mockResolvedValue(`<a href="/apk/${path}/new-app-name-2-0-0-release/">2.0.0</a>`),
+    };
+
+    await expect(resolveApkmirrorReleaseSlug(path, '1.0.0', { page })).resolves.toBe(
+      `https://www.apkmirror.com/apk/${path}/old-app-name-1-0-0-release/`
+    );
+    expect(page.goto.mock.calls.map(([url]) => url)).toEqual([
+      `https://www.apkmirror.com/apk/${path}/all-versions/`, inferredUrl,
+    ]);
+  });
+
+  test.each([403, 429, 500])('does not treat an inferred HTTP %i as a missing release', async (status) => {
+    const path = 'example/old-app-name';
+    const html = `<a href="/apk/${path}/new-app-name-2-0-0-release/">2.0.0</a>`;
+    const fetchImpl = jest.fn()
+      .mockResolvedValueOnce({ ok: true, text: async () => html })
+      .mockResolvedValueOnce({ ok: false, status });
+
+    await expect(resolveApkmirrorReleaseSlug(path, '1.0.0', { fetchImpl })).rejects.toMatchObject({ status });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  test('propagates network errors while checking an inferred release', async () => {
+    const path = 'example/old-app-name';
+    const html = `<a href="/apk/${path}/new-app-name-2-0-0-release/">2.0.0</a>`;
+    const error = new Error('connection reset');
+    const fetchImpl = jest.fn()
+      .mockResolvedValueOnce({ ok: true, text: async () => html })
+      .mockRejectedValueOnce(error);
+
+    await expect(resolveApkmirrorReleaseSlug(path, '1.0.0', { fetchImpl })).rejects.toBe(error);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  test('keeps a reachable inferred release and does not try the legacy URL', async () => {
+    const path = 'example/old-app-name';
+    const html = `<a href="/apk/${path}/new-app-name-2-0-0-release/">2.0.0</a>`;
+    const fetchImpl = jest.fn()
+      .mockResolvedValueOnce({ ok: true, text: async () => html })
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+
+    await expect(resolveApkmirrorReleaseSlug(path, '1.0.0', { fetchImpl })).resolves.toBe(
+      `https://www.apkmirror.com/apk/${path}/new-app-name-1-0-0-release/`
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  test('does not probe an inferred URL identical to the legacy candidate', async () => {
+    const path = 'example/old-app-name';
+    const html = `<a href="/apk/${path}/old-app-name-2-0-0-release/">2.0.0</a>`;
+    const fetchImpl = jest.fn().mockResolvedValueOnce({ ok: true, text: async () => html });
+
+    await expect(resolveApkmirrorReleaseSlug(path, '1.0.0', { fetchImpl })).resolves.toBe(
+      `https://www.apkmirror.com/apk/${path}/old-app-name-1-0-0-release/`
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not treat a browser challenge with HTTP 404 as a missing release', async () => {
+    const path = 'example/old-app-name';
+    const page = {
+      goto: jest.fn()
+        .mockResolvedValueOnce({ status: () => 200 })
+        .mockResolvedValue({ status: () => 404 }),
+      waitForTimeout: jest.fn().mockResolvedValue(),
+      title: jest.fn().mockResolvedValueOnce('APKMirror').mockResolvedValue('Just a moment'),
+      content: jest.fn().mockResolvedValue(`<a href="/apk/${path}/new-app-name-2-0-0-release/">2.0.0</a>`),
+    };
+
+    await expect(resolveApkmirrorReleaseSlug(path, '1.0.0', { page })).rejects.toThrow('Cloudflare block');
+    expect(page.goto).toHaveBeenCalledTimes(2);
+  });
+
   // SD Maid (darken) ships its upstream tag as `2.0.2` but APKMirror
   // lists the same build under `/sd-maid-2-se-system-cleaner-2-0-2-rc0-release/`.
   // The exact `-2-0-2-release/` match misses; the rc0 fallback must pick
@@ -390,9 +531,9 @@ describe('resolveApkmirrorReleaseSlug', () => {
   // reuse it for the slug scrape: Chromium's TLS fingerprint passes
   // Cloudflare. This test exercises that path end-to-end.
   test('resolves the slug via a Playwright page when provided', async () => {
-    const goto = jest.fn(() => Promise.resolve({ ok: () => true }));
+    const goto = jest.fn(() => Promise.resolve({ status: () => 200 }));
     const content = jest.fn(() => Promise.resolve(sofascoreAllVersionsHtml));
-    const page = { goto, content };
+    const page = { goto, content, title: async () => 'APKMirror', waitForTimeout: jest.fn() };
 
     const url = await resolveApkmirrorReleaseSlug(sofascorePath, '26.07.27', { page });
 
@@ -410,6 +551,7 @@ describe('resolveApkmirrorReleaseSlug', () => {
     const page = {
       goto: jest.fn(() => Promise.resolve({ ok: () => false, status: () => 403 })),
       content: jest.fn(),
+      title: async () => 'Attention Required! | Cloudflare', waitForTimeout: jest.fn(),
     };
 
     const url = await resolveApkmirrorReleaseSlug(sofascorePath, '26.07.27', { page });
@@ -446,12 +588,12 @@ describe('resolveApkmirrorReleaseSlugViaChromium', () => {
   });
 
   test('launches Chromium, navigates to /all-versions/, and returns the resolved slug', async () => {
-    const goto = jest.fn(() => Promise.resolve({ ok: () => true }));
+    const goto = jest.fn(() => Promise.resolve({ status: () => 200 }));
     const content = jest.fn(() => Promise.resolve(sofascoreAllVersionsHtml));
-    const newPage = jest.fn(() => Promise.resolve({ goto, content }));
+    const newPage = jest.fn(() => Promise.resolve({ goto, content, title: async () => 'APKMirror', waitForTimeout: jest.fn() }));
     const close = jest.fn(() => Promise.resolve());
     const newContext = jest.fn(() => Promise.resolve({ newPage }));
-    const launch = jest.fn(() => Promise.resolve({ newContext, close }));
+    const launch = jest.fn(() => Promise.resolve({ newContext, close, version: () => '151.0.0.0' }));
 
     jest.doMock('playwright', () => ({ chromium: { launch } }));
 
@@ -464,8 +606,9 @@ describe('resolveApkmirrorReleaseSlugViaChromium', () => {
     expect(launch).toHaveBeenCalledTimes(1);
     expect(newContext).toHaveBeenCalledTimes(1);
     expect(newPage).toHaveBeenCalledTimes(1);
-    expect(goto).toHaveBeenCalledTimes(1);
-    expect(goto.mock.calls[0][0]).toBe(
+    expect(goto).toHaveBeenCalledTimes(2);
+    expect(goto.mock.calls[0][0]).toBe('https://www.apkmirror.com/');
+    expect(goto.mock.calls[1][0]).toBe(
       `https://www.apkmirror.com/apk/${sofascorePath}/all-versions/`
     );
     expect(content).toHaveBeenCalledTimes(1);
@@ -473,11 +616,11 @@ describe('resolveApkmirrorReleaseSlugViaChromium', () => {
   });
 
   test('returns the path-slug fallback when Chromium also fails on /all-versions/', async () => {
-    const goto = jest.fn(() => Promise.resolve({ ok: () => false, status: () => 403 }));
-    const newPage = jest.fn(() => Promise.resolve({ goto, content: jest.fn() }));
+    const goto = jest.fn(url => Promise.resolve({ status: () => url === 'https://www.apkmirror.com/' ? 200 : 403 }));
+    const newPage = jest.fn(() => Promise.resolve({ goto, content: jest.fn(), title: async () => 'APKMirror', waitForTimeout: jest.fn() }));
     const close = jest.fn(() => Promise.resolve());
     const newContext = jest.fn(() => Promise.resolve({ newPage }));
-    const launch = jest.fn(() => Promise.resolve({ newContext, close }));
+    const launch = jest.fn(() => Promise.resolve({ newContext, close, version: () => '151.0.0.0' }));
 
     jest.doMock('playwright', () => ({ chromium: { launch } }));
 
@@ -489,4 +632,24 @@ describe('resolveApkmirrorReleaseSlugViaChromium', () => {
     );
     expect(close).toHaveBeenCalledTimes(1);
   });
+});
+
+test('list-page 429 propagates rather than requesting a fallback release', async () => {
+  const fetchImpl = jest.fn(async () => { throw Object.assign(new Error('throttled'), { status: 429 }); });
+  await expect(resolveApkmirrorReleaseSlug('example/app', '1.0', { fetchImpl })).rejects.toMatchObject({ status: 429 });
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+});
+
+test.each(['2', 'Sun, 08 Nov 2026 12:00:00 GMT', 'invalid', '999999'])('curl HTML 429 shares Retry-After %s and does not resolve another slug', async value => {
+  const { resolveApkmirrorReleaseSlug } = require('../unified-downloader');
+  const cooldown = jest.fn();
+  const { withApkmirrorPacing } = require('../apkmirror-pacing');
+  withApkmirrorPacing.mockImplementationOnce(fn => fn({ cooldown }));
+  const execAsync = jest.fn(async () => ({ stdout: `HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${value}\r\n\r\nblocked\n429` }));
+  const spy = jest.spyOn(require('node:util'), 'promisify').mockReturnValue(execAsync);
+  try {
+    await expect(resolveApkmirrorReleaseSlug('example/app', '1.0')).rejects.toMatchObject({ status: 429 });
+    expect(cooldown).toHaveBeenCalledWith(value);
+    expect(execAsync).toHaveBeenCalledTimes(1);
+  } finally { spy.mockRestore(); }
 });

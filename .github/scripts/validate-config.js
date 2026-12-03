@@ -23,7 +23,7 @@
  * What this validates:
  *   - Top-level shape: patch_repos (object, non-empty), cli.repo /
  *     cli.branch, preferred_arch (optional, known ABI).
- *   - Each per-app entry has name / repo / branch / apkmirror_path
+ *   - Each per-app entry has name / repo / branch (apkmirror_path optional)
  *     with the right shape.
  *   - pin_version / pin_patch_tag, when present, look like real
  *     version strings and tag strings (catches typos like "v1,18.3").
@@ -52,6 +52,7 @@ const KNOWN_ABIS = new Set([
 const KNOWN_TOP_LEVEL = new Set([
   'preferred_arch',
   'auto_update_urls',
+  'honor_patch_opt_ins',
   'patch_repos',
   'cli',
   'download_urls',
@@ -65,11 +66,52 @@ const KNOWN_APP_KEYS = new Set([
   'apkmirror_path',
   'pin_version',
   'pin_patch_tag',
+  'min_sdk',
   'display_name',
+  'extra_patches',
+  'patch_options',
 ]);
+
+const { parsePatchSource } = require('./patch-source');
+
+/** Option key: what morphe-desktop takes before `=` in -Okey=value. */
+const OPTION_KEY_RE = /^[^\s=\0]+$/;
+
+/** Problems with a patch_options value; empty when valid. Values are strings,
+ * Booleans, safe whole numbers or plain decimals (no exponent). */
+function patchOptionsErrors(options) {
+  const isMap = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!isMap(options)) return ['patch_options must be an object of {"Patch name": {"key": value}}.'];
+  const errors = [];
+  const seen = new Map();
+  for (const [patch, values] of Object.entries(options)) {
+    if (!patch.length) errors.push('patch_options has an empty patch name.');
+    if (patch.includes('\0')) errors.push(`patch_options["${patch}"]: patch names can't contain NUL.`);
+    const other = seen.get(patch.toLowerCase());
+    if (other !== undefined) errors.push(`patch_options has "${other}" and "${patch}", which differ only in case.`);
+    seen.set(patch.toLowerCase(), patch);
+    if (!isMap(values) || !Object.keys(values).length) {
+      errors.push(`patch_options["${patch}"] must be a non-empty object of {"key": value}.`);
+      continue;
+    }
+    for (const [key, value] of Object.entries(values)) {
+      const where = `patch_options["${patch}"]["${key}"]`;
+      if (!OPTION_KEY_RE.test(key)) errors.push(`${where}: option keys must be non-empty, without spaces, "=" or NUL.`);
+      const ok = typeof value === 'boolean'
+        || (typeof value === 'string' && !value.includes('\0'))
+        || (typeof value === 'number' && (Number.isSafeInteger(value) || /^-?\d+\.\d+$/.test(String(value))));
+      if (!ok) errors.push(`${where} must be a string (no NUL), true/false, a whole number up to 2^53, or a plain decimal.`);
+    }
+  }
+  return errors;
+}
 
 /** owner/repo slug — used by every <owner>/<repo> entry. */
 const REPO_RE = /^[^/\s]+\/[^/\s]+$/;
+
+/** Patch source: a bare GitHub slug, or `<host>:owner/project`. The host is
+ * only shape-checked here; parsePatchSource decides which hosts exist. */
+const PATCH_SOURCE_RE = /^(?:[a-z][a-z0-9]*:)?[^/\s:]+\/[^/\s]+$/;
 
 /** APKMirror path — `publisher/package-name`, no slashes beyond the one. */
 const APK_PATH_RE = /^[^/\s]+\/[^/\s]+$/;
@@ -78,8 +120,8 @@ const APK_PATH_RE = /^[^/\s]+\/[^/\s]+$/;
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 
 /** Android package id — `com.example.foo`. At least one dot, each
- * segment starts with a letter, contains `[a-z0-9_]`. */
-const PACKAGE_ID_RE = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/;
+ * segment starts with a letter, contains `[A-Za-z0-9_]`. */
+const PACKAGE_ID_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
 
 /** Numeric `X[.Y[.Z...]]` — what `pin_version` should look like. */
 const PIN_VERSION_RE = /^\d+(\.\d+)+$/;
@@ -132,6 +174,14 @@ function validateConfig(config) {
       level: 'error',
       appId: null,
       message: `auto_update_urls must be a boolean (got ${typeof config.auto_update_urls}).`,
+    });
+  }
+
+  if ('honor_patch_opt_ins' in config && typeof config.honor_patch_opt_ins !== 'boolean') {
+    issues.push({
+      level: 'error',
+      appId: null,
+      message: `honor_patch_opt_ins must be a boolean (got ${typeof config.honor_patch_opt_ins}).`,
     });
   }
 
@@ -255,15 +305,24 @@ function validateConfig(config) {
       }
     }
 
-    // repo
-    if (typeof entry.repo !== 'string' || !REPO_RE.test(entry.repo)) {
+    // repo — a bare "owner/repo" GitHub slug, or "gitlab:owner/project".
+    // parsePatchSource is the single authority on what the pipeline can
+    // actually address and verify; anything else is rejected here rather
+    // than failing an hour into the matrix.
+    if (typeof entry.repo !== 'string' || !PATCH_SOURCE_RE.test(entry.repo)) {
       issues.push({
         level: 'error',
         appId,
         message:
-          `repo must be an "owner/repo" slug ` +
-          `(no slashes, no whitespace). Got: ${JSON.stringify(entry.repo)}.`,
+          `repo must be an "owner/repo" slug or "gitlab:owner/project" ` +
+          `(no extra slashes, no whitespace). Got: ${JSON.stringify(entry.repo)}.`,
       });
+    } else {
+      try {
+        parsePatchSource(entry.repo);
+      } catch (error) {
+        issues.push({ level: 'error', appId, message: error.message });
+      }
     }
 
     // branch
@@ -283,14 +342,16 @@ function validateConfig(config) {
       });
     }
 
-    // apkmirror_path
-    if (typeof entry.apkmirror_path !== 'string' || entry.apkmirror_path.length === 0) {
+    // apkmirror_path (optional: without it the APKMirror sources are skipped)
+    if (!('apkmirror_path' in entry)) {
+      // fine
+    } else if (typeof entry.apkmirror_path !== 'string' || entry.apkmirror_path.length === 0) {
       issues.push({
         level: 'error',
         appId,
         message:
-          `apkmirror_path is required (the APKMirror URL slug for this ` +
-          `package, e.g. "google-inc/youtube").`,
+          `apkmirror_path must be a non-empty string (the APKMirror URL slug ` +
+          `for this package, e.g. "google-inc/youtube"), or be left out.`,
       });
     } else if (!APK_PATH_RE.test(entry.apkmirror_path)) {
       issues.push({
@@ -316,6 +377,19 @@ function validateConfig(config) {
       }
     }
 
+    // min_sdk (optional): the lowest Android API level the patches support
+    if ('min_sdk' in entry) {
+      if (!Number.isSafeInteger(entry.min_sdk) || entry.min_sdk < 1 || entry.min_sdk > 99) {
+        issues.push({
+          level: 'error',
+          appId,
+          message:
+            `min_sdk ${JSON.stringify(entry.min_sdk)} must be a whole ` +
+            `Android API level from 1 to 99, such as 30 (Android 11).`,
+        });
+      }
+    }
+
     // pin_patch_tag
     if ('pin_patch_tag' in entry) {
       if (typeof entry.pin_patch_tag !== 'string' || !PIN_TAG_RE.test(entry.pin_patch_tag)) {
@@ -327,6 +401,49 @@ function validateConfig(config) {
             `release tag, e.g. "v1.18.3" or "v1.24.0-dev.8".`,
         });
       }
+    }
+
+    // extra_patches (optional): { "owner/repo": ["Patch name", ...] }, GitHub only
+    if ('extra_patches' in entry) {
+      const extra = entry.extra_patches;
+      if (extra === null || typeof extra !== 'object' || Array.isArray(extra)) {
+        issues.push({
+          level: 'error',
+          appId,
+          message: 'extra_patches must be an object of {"owner/repo": ["Patch name", ...]}.',
+        });
+      } else {
+        for (const [source, names] of Object.entries(extra)) {
+          if (source.includes(':')) {
+            issues.push({
+              level: 'error',
+              appId,
+              message:
+                `extra_patches source "${source}" is not supported: extra patch ` +
+                `bundles must be GitHub "owner/repo" slugs (GitLab only works as the app's own repo).`,
+            });
+          } else if (!REPO_RE.test(source)) {
+            issues.push({
+              level: 'error',
+              appId,
+              message: `extra_patches source "${source}" must be an "owner/repo" slug (no extra slashes, no whitespace).`,
+            });
+          }
+          if (!Array.isArray(names) || names.length === 0 ||
+              names.some((name) => typeof name !== 'string' || name.length === 0)) {
+            issues.push({
+              level: 'error',
+              appId,
+              message: `extra_patches["${source}"] must be a non-empty array of patch names.`,
+            });
+          }
+        }
+      }
+    }
+
+    // patch_options (optional): { "Patch name": { "key": value, ... } }
+    if ('patch_options' in entry) {
+      for (const message of patchOptionsErrors(entry.patch_options)) issues.push({ level: 'error', appId, message });
     }
 
     // display_name (optional)
@@ -373,6 +490,7 @@ module.exports = {
   KNOWN_TOP_LEVEL,
   KNOWN_APP_KEYS,
   REPO_RE,
+  PATCH_SOURCE_RE,
   APK_PATH_RE,
   NAME_RE,
   PACKAGE_ID_RE,

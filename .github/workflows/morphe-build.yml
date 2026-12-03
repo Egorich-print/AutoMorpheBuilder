@@ -1,7 +1,17 @@
 name: Build Morphe-patched apps
+run-name: ${{ inputs.apps && format('Build only {0}', inputs.apps) || 'Build Morphe-patched apps' }}
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild apps even if their release is current"
+        type: boolean
+        default: false
+      apps:
+        description: "Build only these apps (names or package ids, comma-separated). Empty = all"
+        type: string
+        default: ""
   schedule:
     - cron: "15 5 * * *" # daily at 05:15 UTC
 
@@ -14,15 +24,16 @@ on:
 permissions:
   contents: read
 
-# Allow only one in-flight build for this workflow. Concurrent runs would
-# race on patches.json / config.json updates; this lets the runner cancel
-# the older one instead of producing a corrupt commit.
+# Queue builds instead of cancelling a run that may already be publishing.
+# A scheduled run skipped by DAILY_BUILDS=paused gets its own group, or it
+# would replace a manual run waiting in this one.
 concurrency:
-  group: morphe-build
+  group: ${{ (github.event_name == 'schedule' && vars.DAILY_BUILDS == 'paused') && 'morphe-build-skipped' || 'morphe-build' }}
   cancel-in-progress: false
 
 jobs:
   check-versions:
+    if: github.event_name != 'schedule' || vars.DAILY_BUILDS != 'paused'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -35,15 +46,12 @@ jobs:
       # from the `check` step (resolved tags) and are passed through.
       should-build: ${{ steps.filter.outputs.should-build }}
       matrix-include: ${{ steps.filter.outputs.matrix-include }}
+      compat-failed: ${{ steps.filter.outputs.compat-failed }}
       repo-versions: ${{ steps.check.outputs.repo-versions }}
       cli-version: ${{ steps.check.outputs.cli-version }}
-      cli-branch: ${{ steps.check.outputs.cli-branch }}
       cli-repo: ${{ steps.check.outputs.cli-repo }}
       skip-list: ${{ steps.filter.outputs.skip-list }}
-      # Apps excluded from this build (unusable patch repo / upstream
-      # no longer lists the package). Preflight merges its own findings
-      # into the list; the filter step drops them from the matrix.
-      excluded-apps: ${{ steps.preflight.outputs.excluded-apps }}
+      excluded-apps: ${{ steps.check.outputs.excluded-apps }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -68,7 +76,7 @@ jobs:
       - name: Install dependencies
         # PR 3: npm ci installs ajv (devDep) used by the validate
         # step below. Installed once and reused throughout this job.
-        run: npm ci
+        run: npm ci --no-audit --no-fund
 
       - name: Validate configuration
         # PR 3: gates the whole job on a valid config.json + patches.json
@@ -85,6 +93,8 @@ jobs:
         # matrix. The downstream `filter` step overrides both based on
         # whether every app's release already exists.
         id: check
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
         run: bash .github/scripts/pipeline/check_versions.sh
 
       - name: Set up Java (for morphe-desktop)
@@ -95,7 +105,7 @@ jobs:
         # Java 21 separately. Runs unconditionally so the filter step
         # can compare against existing releases before any of the
         # expensive Playwright / apkeep / APK pre-download steps fire.
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad  # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
@@ -111,6 +121,7 @@ jobs:
         # Morphe-supported version" error 30 minutes later.
         id: preflight
         env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
           CONFIG_FILE: ${{ github.workspace }}/config.json
           REPO_VERSIONS: ${{ steps.check.outputs.repo-versions }}
           EXCLUDED_APPS: ${{ steps.check.outputs.excluded-apps }}
@@ -122,13 +133,22 @@ jobs:
         # filter step can run before the expensive setup.
         id: tools
         env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
           CLI_REPO: ${{ steps.check.outputs.cli-repo }}
           CLI_TAG: ${{ steps.check.outputs.cli-version }}
           REPO_VERSIONS: ${{ steps.check.outputs.repo-versions }}
-          # Apps on an unusable patch repo are excluded, so their .mpp
-          # is never downloaded (the release archive does not exist).
           EXCLUDED_APPS: ${{ steps.check.outputs.excluded-apps }}
         run: bash .github/scripts/pipeline/download_morphe_tools.sh
+
+      - name: Validate deferred patch metadata
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          CONFIG_FILE: ${{ github.workspace }}/config.json
+          REPO_VERSIONS: ${{ steps.check.outputs.repo-versions }}
+          CLI_TAG: ${{ steps.check.outputs.cli-version }}
+          TOOLS_DIR: ${{ env.TOOLS_DIR }}
+          EXCLUDED_APPS: ${{ steps.check.outputs.excluded-apps }}
+        run: node .github/scripts/preflight-apps.js
 
       - name: Compat probe (per-app runtime check)
         # See AGENTS.md "Common failures" → "java.lang.NoSuchMethodError" for the full rationale.
@@ -147,15 +167,16 @@ jobs:
         # those entries from the matrix and emits a skip-list for
         # pre_download_apks.sh. When every entry is already current,
         # should-build flips to false → build + create-release skip.
-        # FORCE_BUILD bypasses that check so manual `Run workflow` runs
-        # always patch + release, regardless of whether a release for
-        # the current tag already exists.
+        # FORCE_BUILD (the dispatch `force` box, unticked by default)
+        # bypasses that check so the run patches + releases even when a
+        # release for the current tag already exists.
         id: filter
         env:
           REPO_VERSIONS: ${{ steps.check.outputs.repo-versions }}
           TOOLS_DIR: tools
           CLI_VERSION: ${{ steps.check.outputs.cli-version }}
-          FORCE_BUILD: ${{ github.event_name == 'workflow_dispatch' }}
+          FORCE_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+          ONLY_APPS: ${{ github.event_name == 'workflow_dispatch' && inputs.apps || '' }}
           EXCLUDED_APPS: ${{ steps.preflight.outputs.excluded-apps }}
         run: bash .github/scripts/pipeline/check_existing_releases.sh
 
@@ -180,7 +201,13 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: /usr/local/bin/apkeep
-          key: apkeep-${{ runner.os }}-v1
+          key: apkeep-${{ runner.os }}-${{ hashFiles('.github/scripts/pipeline/install_apkeep.sh') }}
+
+      - name: Install optional Google Play downloader
+        # Google Play refuses anonymous logins from GitHub-hosted runners, so skip
+        # it there unless repository variable GOOPDL_ON_GITHUB_RUNNERS is 'on'.
+        if: steps.filter.outputs.should-build == 'true' && (runner.environment != 'github-hosted' || vars.GOOPDL_ON_GITHUB_RUNNERS == 'on')
+        run: bash .github/scripts/pipeline/install_goopdl.sh
 
       - name: Install apkeep
         if: steps.filter.outputs.should-build == 'true'
@@ -211,7 +238,7 @@ jobs:
 
       - name: Pre-download APKs (parallel)
         id: download-apks
-        if: steps.filter.outputs.should-build == 'true'
+        if: steps.filter.outputs.should-build == 'true' && vars.PRE_DOWNLOAD != 'off'
         env:
           REPO_VERSIONS: ${{ steps.check.outputs.repo-versions }}
           APKMIRROR_API_USER: ${{ secrets.APKMIRROR_API_USER }}
@@ -223,10 +250,12 @@ jobs:
         run: bash .github/scripts/pipeline/pre_download_apks.sh
 
       - name: Upload pre-downloaded APKs
-        if: steps.filter.outputs.should-build == 'true'
+        if: steps.filter.outputs.should-build == 'true' && vars.PRE_DOWNLOAD != 'off'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: pre-downloaded-apks
+          # APK bundles are already compressed; zlib mostly burns CPU here.
+          compression-level: 0
           path: |
             tools/apks/**/*.apk
             tools/apks/**/*.xapk
@@ -235,21 +264,29 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
+  report-compat-failures:
+    # The other apps carry on, but an app the compat probe dropped must still
+    # turn the run red rather than vanish from it.
+    needs: check-versions
+    if: needs.check-versions.outputs.compat-failed != '' && needs.check-versions.outputs.compat-failed != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Fail the run for dropped apps
+        env:
+          DROPPED: ${{ needs.check-versions.outputs.compat-failed }}
+        run: |
+          echo "::error::Dropped by the compat probe, not built: ${DROPPED}. See the probe's step summary."
+          exit 1
+
   build:
     needs: check-versions
     if: needs.check-versions.outputs.should-build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Gated by the `signing` GitHub environment so KEYSTORE_BASE64 /
-    # KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD are scoped to this
-    # job (and create-release downstream). Previously the sign job
-    # held the secrets; now morphe-desktop's `patch --keystore` runs
-    # in this job (morphe-desktop auto-detects PKCS12 / JKS / BKS and
-    # converts internally — see .github/scripts/pipeline/patch_apk.sh).
-    # The trust boundary that previously separated `build` and `sign`
-    # is intentionally dissolved: morphe-desktop's built-in signing
-    # requires the keystore at patch time.
-    environment: signing
+    # Runs third-party patch code, so it gets no signing secrets. The APKs
+    # it uploads are unsigned; create-release signs them.
     permissions:
       contents: read
 
@@ -268,9 +305,7 @@ jobs:
       PATCH_TAG: ${{ matrix.patchTag }}
       PATCH_SLUG: ${{ matrix.patchSlug }}
       CLI_VERSION: ${{ needs.check-versions.outputs.cli-version }}
-      CLI_BRANCH: ${{ needs.check-versions.outputs.cli-branch }}
       CLI_REPO: ${{ needs.check-versions.outputs.cli-repo }}
-      KEYSTORE_FILE: tools/source.keystore
 
     steps:
       - name: Checkout
@@ -279,13 +314,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Java (for morphe-desktop)
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad  # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Verify dependencies
-        id: deps
         run: |
           for tool in curl jq unzip; do
             if ! command -v "$tool" >/dev/null 2>&1; then
@@ -303,6 +337,7 @@ jobs:
         continue-on-error: true
 
       - name: Restore pre-downloaded APKs from check-versions
+        if: vars.PRE_DOWNLOAD != 'off'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: pre-downloaded-apks
@@ -320,7 +355,13 @@ jobs:
           cache: npm
 
       - name: Install runtime dependencies
-        run: npm ci --omit=dev
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: Install optional Google Play downloader
+        # Google Play refuses anonymous logins from GitHub-hosted runners, so skip
+        # it there unless repository variable GOOPDL_ON_GITHUB_RUNNERS is 'on'.
+        if: (runner.environment != 'github-hosted' || vars.GOOPDL_ON_GITHUB_RUNNERS == 'on')
+        run: bash .github/scripts/pipeline/install_goopdl.sh
 
       - name: Ensure apkeep is available
         run: |
@@ -356,6 +397,7 @@ jobs:
       - name: Get latest Morphe patches + CLI + APKEditor
         id: morphe
         env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
           PATCH_REPO: ${{ matrix.patchRepo }}
           PATCH_TAG: ${{ matrix.patchTag }}
           PATCH_SLUG: ${{ matrix.patchSlug }}
@@ -368,7 +410,6 @@ jobs:
         id: targetver_prep
         env:
           APP_ID: ${{ matrix.appId }}
-          PATCH_REPO: ${{ matrix.patchRepo }}
         run: bash .github/scripts/pipeline/prepare_target_version.sh
 
       - name: Resolve supported version for ${{ matrix.appId }}
@@ -381,13 +422,16 @@ jobs:
           RESOLVED_VERSION: ${{ matrix.targetVersion }}
         run: bash scripts/resolve-target-version.sh
 
-      - name: Cache APK for ${{ matrix.appId }}
+      - name: Restore APK cache for ${{ matrix.appId }}
+        # Every save has its own key (see "Save APK cache"), so a bad original is
+        # replaced by a newer entry. The key below never exists; restore-keys
+        # restores the newest entry of this version.
         id: cache-apk
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ env.APKS_DIR }}
-          key: apk-${{ matrix.appId }}-${{ steps.targetver.outputs.version }}
-          restore-keys: apk-${{ matrix.appId }}-
+          key: apk-${{ matrix.appId }}-${{ steps.targetver.outputs.version }}-none-${{ github.run_id }}
+          restore-keys: apk-${{ matrix.appId }}-${{ steps.targetver.outputs.version }}-
 
       - name: Install aapt for APK version validation
         id: aapt
@@ -428,55 +472,19 @@ jobs:
           APKMIRROR_API_USER: ${{ secrets.APKMIRROR_API_USER }}
           APKMIRROR_API_PASS: ${{ secrets.APKMIRROR_API_PASS }}
           TARGET_VERSION: ${{ steps.targetver.outputs.version }}
-          TARGET_VERSIONS: ${{ steps.targetver.outputs.versions }}
           APKS_DIR: ${{ env.APKS_DIR }}
           TOOLS_DIR: ${{ env.TOOLS_DIR }}
           APKEDITOR_JAR: ${{ steps.morphe.outputs.apkeditor_jar }}
-          PINNED_CHECK: ${{ steps.targetver_prep.outputs.pinned }}
           PATCH_REPO: ${{ matrix.patchRepo }}
-          MORPHE_CLI_JAR: ${{ steps.targetver_prep.outputs.jar }}
           MANUAL_URL: ${{ steps.targetver_prep.outputs.url }}
           RUNNER_TEMP: ${{ runner.temp }}
         run: node "$GITHUB_WORKSPACE/.github/scripts/download-supported-apk.js"
 
-      - name: Decode signing keystore
-        # The only step in this job that touches KEYSTORE_BASE64.
-        # morphe-desktop's `patch --keystore` auto-detects PKCS12 /
-        # JKS / BKS from the file contents (no extension sniffing, no
-        # BouncyCastle conversion needed) and signs in place. The
-        # decoded file lands under $TOOLS_DIR and never leaves the
-        # runner. patch_apk.sh hard-fails the job if the keystore is
-        # missing or the password is wrong — there is no silent
-        # unsigned output path.
-        env:
-          TOOLS_DIR: ${{ env.TOOLS_DIR }}
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-        run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::KEYSTORE_BASE64 secret is required (signed builds are enforced)."
-            exit 1
-          fi
-          if [ -z "$KEYSTORE_PASSWORD" ]; then
-            echo "::error::KEYSTORE_PASSWORD secret is required (signed builds are enforced)."
-            exit 1
-          fi
-          mkdir -p "$TOOLS_DIR"
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$TOOLS_DIR/source.keystore"
-          echo "Decoded keystore to $TOOLS_DIR/source.keystore"
-
-      - name: Patch and sign ${{ matrix.name }} with morphe-desktop
-        # See AGENTS.md "Common failures" → "java.lang.NoSuchMethodError"
-        # for the full rationale. morphe-desktop's `patch --keystore`
-        # accepts PKCS12 / JKS / BKS and auto-detects the format from
-        # file contents (not extension), converting to BKS internally
-        # without touching the original file. The decoded keystore
-        # from the previous step is passed straight in — no manual
-        # type detection, no BouncyCastle conversion, no separate
-        # sign-and-rewrite step. If the keystore is invalid or the
-        # password is wrong, morphe-desktop exits non-zero and this
-        # step fails the workflow loudly (no `--unsigned` fallback).
+      - name: Patch ${{ matrix.name }} with morphe-desktop
+        # See AGENTS.md "Common failures" → "java.lang.NoSuchMethodError".
+        # continue-on-error: "Retry on a fresh original" may rescue it; "Fail the build" ends it otherwise.
         id: patch
+        continue-on-error: true
         env:
           APP_ID: ${{ matrix.appId }}
           APP_NAME: ${{ matrix.name }}
@@ -491,27 +499,68 @@ jobs:
           RUNNER_TEMP: ${{ runner.temp }}
           ANDROID_HOME: /tmp/android-sdk
           ANDROID_BUILD_TOOLS_VERSION: ${{ steps.aapt.outputs.ANDROID_BUILD_TOOLS_VERSION }}
-          KEYSTORE_FILE: ${{ env.KEYSTORE_FILE }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          EXTRA_PATCH_TAGS: ${{ toJSON(matrix.extraTags) }}
         run: bash .github/scripts/pipeline/patch_apk.sh
 
-      - name: Upload signed patched ${{ matrix.name }}
-        # The artifact name preserves the shape create-release already
-        # downloads (it pattern-matches `*-v*` from the build job's
-        # matrix entries). The downstream `create-release` job reads
-        # the signed APK from this artifact directly — no separate
-        # sign job between build and create-release anymore.
+      - name: Retry ${{ matrix.name }} on a fresh original
+        # A cached original can share the version and versionCode of the one the
+        # patches target but differ in code, which fails the same way every run.
+        if: steps.patch.outcome == 'failure' && steps.getapk.outputs.source == 'cache'
+        id: retry
+        env:
+          APP_ID: ${{ matrix.appId }}
+          APP_NAME: ${{ matrix.name }}
+          APKMIRROR_API_USER: ${{ secrets.APKMIRROR_API_USER }}
+          APKMIRROR_API_PASS: ${{ secrets.APKMIRROR_API_PASS }}
+          TARGET_VERSION: ${{ steps.targetver.outputs.version }}
+          APKS_DIR: ${{ env.APKS_DIR }}
+          TOOLS_DIR: ${{ env.TOOLS_DIR }}
+          OUT_DIR: ${{ env.OUT_DIR }}
+          APKEDITOR_JAR: ${{ steps.morphe.outputs.apkeditor_jar }}
+          PATCH_REPO: ${{ matrix.patchRepo }}
+          PATCH_TAG: ${{ matrix.patchTag }}
+          PATCH_SLUG: ${{ matrix.patchSlug }}
+          MANUAL_URL: ${{ steps.targetver_prep.outputs.url }}
+          RUNNER_TEMP: ${{ runner.temp }}
+          ANDROID_HOME: /tmp/android-sdk
+          ANDROID_BUILD_TOOLS_VERSION: ${{ steps.aapt.outputs.ANDROID_BUILD_TOOLS_VERSION }}
+          EXTRA_PATCH_TAGS: ${{ toJSON(matrix.extraTags) }}
+        run: bash .github/scripts/pipeline/retry_fresh_original.sh
+
+      - name: Save APK cache for ${{ matrix.appId }}
+        # Only a file this run fetched (download, pre-download or the retry), and
+        # also when patching failed, so a day the patches don't match isn't repeated.
+        if: ${{ !cancelled() && (steps.getapk.outputs.source == 'download' || steps.getapk.outputs.source == 'preloaded' || steps.retry.outputs.fresh == 'true') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ env.APKS_DIR }}
+          key: apk-${{ matrix.appId }}-${{ steps.targetver.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Fail the build if patching ${{ matrix.name }} failed
+        if: ${{ !cancelled() && steps.patch.outcome == 'failure' && steps.retry.outcome != 'success' }}
+        env:
+          APP_NAME: ${{ matrix.name }}
+        run: |
+          echo "::error::Patching $APP_NAME failed (see the patch step above)."
+          exit 1
+
+      - name: Upload patched ${{ matrix.name }}
+        # The artifact name is what create-release pattern-matches (`*-v*`).
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: ${{ matrix.name }}-v${{ steps.getapk.outputs.version }}-${{ matrix.patchTag }}
-          path: out/${{ steps.patch.outputs.output }}
+          path: |
+            out/${{ steps.retry.outputs.output || steps.patch.outputs.output }}
+            out/*.package
           retention-days: 3
           compression-level: 0
 
   create-release:
     needs: [check-versions, build]
+    # Match update-patches.yml; serialize mutations, not the expensive build.
+    concurrency:
+      group: morphe-writes-to-main
+      cancel-in-progress: false
     # Release whatever the matrix successfully produced. The build matrix
     # already runs with `fail-fast: false`, so a single bad app lets every
     # other leg finish — but the matrix `needs.build.result` value that
@@ -537,21 +586,16 @@ jobs:
     environment: signing
     permissions:
       contents: write
+      actions: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Download signed APKs from build job
-        # Each `build` matrix entry now produces a signed APK directly
-        # (morphe-desktop's `patch --keystore`) and uploads it under
-        # `<name>-v<ver>-<patches>`. There is no separate `sign` job —
-        # create-release downloads every per-matrix artifact with
-        # `pattern: '*-v*'` + `merge-multiple: true`. create_release.sh
-        # iterates $APKS_DIR/*.apk unchanged. Failed matrix legs never
-        # reached the upload step, so partial-failure downloads only
-        # contain artifacts for the apps that built successfully.
+      - name: Download patched APKs from build job
+        # Failed matrix legs never reached the upload step, so partial-failure
+        # downloads only contain the apps that built successfully.
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           pattern: '*-v*'
@@ -561,12 +605,36 @@ jobs:
       - name: List downloaded APKs
         run: ls -la apks/
 
+      - name: Set up Java (for keytool and the SDK installer)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android build-tools for signing
+        id: aapt
+        env:
+          ANDROID_HOME: /tmp/android-sdk
+        run: bash .github/scripts/pipeline/install_aapt.sh
+
+      - name: Sign APKs
+        # The only step that touches the keystore. No patch code runs in this job.
+        env:
+          APKS_DIR: apks
+          ANDROID_HOME: /tmp/android-sdk
+          ANDROID_BUILD_TOOLS_VERSION: ${{ steps.aapt.outputs.ANDROID_BUILD_TOOLS_VERSION }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: bash .github/scripts/pipeline/sign_apks.sh
+
       - name: Publish per-app releases
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           APKS_DIR: apks
           CLI_VERSION: ${{ needs.check-versions.outputs.cli-version }}
-          CLI_BRANCH: ${{ needs.check-versions.outputs.cli-branch }}
           REPO_VERSIONS: ${{ needs.check-versions.outputs.repo-versions }}
         run: bash .github/scripts/pipeline/create_release.sh
 
@@ -580,3 +648,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/pipeline/prune_old_releases.sh
+
+      - name: Delete this run's temporary artifacts
+        # Published APKs live on the releases. Private repos on GitHub Free get
+        # 500 MB of artifact storage, so drop the copies once publishing worked.
+        # After a failed publish they stay, for Re-run failed jobs.
+        if: always() && steps.publish.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/pipeline/delete_run_artifacts.sh

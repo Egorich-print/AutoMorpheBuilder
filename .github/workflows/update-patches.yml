@@ -22,12 +22,11 @@ on:
 # Workflow-level default. The `update-patches` job below needs to
 # commit + push to main, so it declares `contents: write` per-job.
 permissions:
-  contents: write
+  contents: read
 
 # Shared concurrency group with morphe-build.yml's create-release step:
-# both push to main (patches.json here, config.json + release tags
-# there). Serializing them prevents a manual update-patches run from
-# racing against a scheduled build's release push.
+# Serialize metadata commits with release/tag mutations. Keep this group
+# identical to create-release.concurrency; builds do not hold the write lock.
 concurrency:
   group: morphe-writes-to-main
   cancel-in-progress: false
@@ -36,6 +35,8 @@ jobs:
   update-patches:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -52,9 +53,17 @@ jobs:
           PATCHES_FILE: patches.json
         run: node scripts/detect-new-repos.js
 
+      - name: Set up Java for verified MPP metadata fallback
+        if: github.event_name == 'workflow_dispatch' || steps.detect.outputs.has_new_repos == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - name: Sync patches.json (skip if no new repos on auto-trigger)
         if: github.event_name == 'workflow_dispatch' || steps.detect.outputs.has_new_repos == 'true'
         env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
           CONFIG_FILE: config.json
           PATCHES_FILE: patches.json
         run: bash scripts/sync-patches.sh
@@ -99,5 +108,5 @@ jobs:
           # in git config or any persisted credential store.
           BRANCH_NAME="${GITHUB_REF_NAME:-main}"
           PUSH_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push "${PUSH_URL}" "HEAD:${BRANCH_NAME}"
+          bash .github/scripts/pipeline/push_with_rebase.sh "${PUSH_URL}" "${BRANCH_NAME}"
           echo "::notice::Committed and pushed: $(git diff --cached --name-only | tr '\n' ' ')"

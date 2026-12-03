@@ -16,11 +16,12 @@ For **security problems**, follow `SECURITY.md` — do **not** open a public iss
 
 This is a config-only change:
 
-1. Add an entry to `config.json` `patch_repos` with `name`, `repo`, `branch`, and `apkmirror_path` (URL slug).
+1. Add an entry to `config.json` `patch_repos` with `name`, `repo`, `branch`, and (recommended) `apkmirror_path` (APKMirror URL slug).
 2. (Optional) Set `pin_version` to lock the build to a specific APK version, or `pin_patch_tag` to lock the patches release.
 3. Trigger `.github/workflows/update-patches.yml` manually to populate `patches.json` from the upstream repo.
 4. Edit `patches.json` to enable/disable specific patches.
-5. Push — the next scheduled or manual build picks up the app via the dynamic matrix.
+5. (Recommended) Add the developer's signing-certificate SHA-256 to `.github/scripts/apk-signers.json`. It's under "APK certificate fingerprints" on any APKMirror download page for the app. Apps not listed build without the check, and the build log and job summary print the APK's signer as an entry ready to paste: compare its digest with APKMirror's before adding it.
+6. Push — the next scheduled or manual build picks up the app via the dynamic matrix.
 
 No `morphe-build.yml` edits are needed; the matrix is derived from `config.json`. See `docs/configuration.md` for field semantics.
 
@@ -71,7 +72,7 @@ chore(workflows): remove stale comments pointing at AGENTS.md
 
 ## Pull requests
 
-PRs go to the `dev` branch. `main` only receives fast-forward merges from `dev`.
+Open a topic branch from current `main` and target PRs at `main`. Scheduled builds use the default branch; an upstream app's `branch: dev` selects that patch repository's releases, not this repository's contribution branch.
 
 Before opening a PR, complete the **Validation** section below and tick every box that applies. Use `.github/pull_request_template.md` — it lists the same checks.
 
@@ -104,6 +105,9 @@ npm ci
 # Unit tests (Jest)
 npm test
 
+# Full local gate: lint, tests, config, agent docs and generated README tables
+npm run check
+
 # Lint JS (flat-config ESLint, scoped to .github/scripts/)
 npm run lint
 
@@ -125,10 +129,10 @@ A "fully green" PR shows no skipped tests, no lint warnings, no `actionlint` fin
 
 ## Repo rules
 
-- **No unsigned APKs.** The build hard-fails on signing errors — do not add an `--unsigned` flag or env-gated skip path.
+- **No unsigned releases.** The build matrix deliberately patches with `--unsigned` so third-party patch code has no signing secrets. `create-release` must sign and verify every APK before publication; do not add an env-gated signing bypass.
 - **No force-pushes to `dev` or `main`.** Squash or rebase locally before pushing.
 - **No secrets in the tree.** The `.gitignore` blocks `*.jks`, `*.keystore`, `*.p12`, `*.pfx`, `*.pem`, `*.b64`, `morphe.jks*`. Do not weaken it.
-- **No workflow `uses:` downgrades.** All `actions/*` references pin to a major version (`@v4` / `@v5` / `@v6` / `@v7` / `@v8`). Dependabot updates them via `.github/dependabot.yml`; do not hand-edit.
+- **No workflow `uses:` downgrades.** Action references are pinned to full commit SHAs with version comments. Preserve those pins; Dependabot updates them via `.github/dependabot.yml`.
 - **No silent skips.** If a check might fail on an upstream change, surface it as `::error::` or `::warning::`, not as a swallowed exception.
 - **`patches.json` toggles are user data.** The `update-patches.yml` workflow preserves existing toggles on sync. Do not mass-reset them.
 

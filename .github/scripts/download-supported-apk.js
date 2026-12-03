@@ -6,10 +6,14 @@
  * validate archives, merge bundles, then verify the exact final package,
  * version and architecture. Pins never silently change version.
  * Required env: APP_ID, TARGET_VERSION, APKS_DIR, TOOLS_DIR, GITHUB_OUTPUT.
- * Optional env: TARGET_VERSIONS, APKEDITOR_JAR, MANUAL_URL, RUNNER_TEMP.
+ * Optional env: APKEDITOR_JAR, MANUAL_URL, RUNNER_TEMP,
+ * FRESH_DOWNLOAD (1 = ignore the APKS_DIR cache (and delete what it holds), the
+ * pre-downloaded TOOLS_DIR/apks files and the downloader's URL caches; the retry after a patch fingerprint failure).
+ * Outputs: apk, version, source (cache | preloaded | download): where the original came from.
  */
 
 const { inspectIdentity } = require('./apk-identity');
+const { versionMatches } = require('../../src/download/version-match');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
@@ -25,16 +29,19 @@ const {
 } = require('./apk-selection');
 const { validateApkBoundary, validateArchiveSafe } = require('../../src/apk/validate-boundary');
 const { validateDownloadedApkAbi } = require('./apk-abi-validator');
+const { checkSigner, UnsignedApkError } = require('../../src/download/signer');
+const { apkeditorMergeArgs } = require('../../src/download/merge-args');
+const minSdkLib = require('../../src/download/min-sdk');
 
 const APP_ID = process.env.APP_ID;
 const TARGET_VERSION = process.env.TARGET_VERSION || '';
-const TARGET_VERSIONS = process.env.TARGET_VERSIONS || '';
 const APKS_DIR = process.env.APKS_DIR;
 const TOOLS_DIR = process.env.TOOLS_DIR;
 const APKEDITOR_JAR = process.env.APKEDITOR_JAR || '';
 const MANUAL_URL = process.env.MANUAL_URL || '';
 const RUNNER_TEMP = process.env.RUNNER_TEMP || '/tmp';
 const GITHUB_OUTPUT = process.env.GITHUB_OUTPUT;
+const FRESH_DOWNLOAD = /^(1|true)$/i.test(process.env.FRESH_DOWNLOAD || '');
 
 if (!APP_ID || !APKS_DIR || !TOOLS_DIR) {
   console.error('::error::APP_ID, APKS_DIR, and TOOLS_DIR are required.');
@@ -61,24 +68,25 @@ function ensureDir(d) {
  * its JSON output can be parsed without an in-process import (avoids
  * polluting the test environment).
  */
+let lastDownloaderStderr = '';
+let lastDownloaderError = '';
+const { parseDownloaderOutput, wrongBuildAnnotation, wrongBuildFromStderr } = require('./failure-reasons');
 function runUnifiedDownloader(appId, version, apksDir) {
   const script = path.join(__dirname, 'unified-downloader.js');
-  const r = spawnSync(process.execPath, [script, appId, version, apksDir], {
+  // stderr still streams live to the log; tee keeps a copy for the failure reason.
+  const errFile = path.join(fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'dl-')), 'stderr.log');
+  const r = spawnSync('bash', ['-c',
+    '{ timeout 600 "$NODE" "$0" "$@" 2>&1 1>&3 3>&- | tee "$ERR_FILE" >&2; } 3>&1',
+    script, appId, version, apksDir], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
-    timeout: 600000,
+    timeout: 620000,
+    env: { ...process.env, NODE: process.execPath, ERR_FILE: errFile },
   });
+  try { lastDownloaderStderr = fs.readFileSync(errFile, 'utf8'); } catch { lastDownloaderStderr = ''; }
+  fs.rmSync(path.dirname(errFile), { recursive: true, force: true });
   if (r.error) return { ok: false, error: r.error.message };
-  const stdout = (r.stdout || '').trim();
-  if (!stdout) return { ok: false, error: 'unified-downloader produced no output' };
-  try {
-    const parsed = JSON.parse(stdout);
-    return parsed.success
-      ? { ok: true, result: parsed }
-      : { ok: false, error: parsed.error || 'unknown' };
-  } catch (e) {
-    return { ok: false, error: `could not parse unified-downloader output: ${e.message}` };
-  }
+  return parseDownloaderOutput(r.stdout);
 }
 
 /**
@@ -159,14 +167,10 @@ function readApkVersion(apkPath) {
  * Merge a split package with APKEditor. Returns true on success (writes
  * `outApk`), false otherwise. Mirrors merge_split_package_with_apkeditor.
  *
- * Flags:
- *   -clean-meta   Strips the META-INF signature block before re-emit.
- *                 morphe-desktop re-signs the merged APK anyway, and the
- *                 original signature is for the per-split contents —
- *                 leaving it in place has caused post-merge install
- *                 failures on some downstream tools. Always safe; the
- *                 cost is one extra pass over the bundle's signature
- *                 entries.
+ * The flag set lives in `apkeditorMergeArgs`, which documents why the
+ * merge keeps the bundle's `META-INF`: patches may read the original
+ * APK's metadata, and morphe-desktop's signer replaces the v1
+ * signature files, so keeping it ships nothing stale.
  */
 function mergeSplitPackageWithApkeditor(splitPkg, outApk) {
   if (!APKEDITOR_JAR || !fs.existsSync(APKEDITOR_JAR)) {
@@ -181,7 +185,7 @@ function mergeSplitPackageWithApkeditor(splitPkg, outApk) {
     // Same fd for both streams: opens the file once instead of twice,
     // which removes the openSync-twice TOCTOU CodeQL flagged.
     const logFd = fs.openSync(mergeLog, 'a');
-    r = spawnSync('java', ['-jar', APKEDITOR_JAR, 'm', '-clean-meta', '-i', splitPkg, '-o', outApk], {
+    r = spawnSync('java', apkeditorMergeArgs(APKEDITOR_JAR, splitPkg, outApk), {
       encoding: 'utf8', stdio: ['ignore', logFd, logFd],
     });
   } catch (e) {
@@ -268,6 +272,8 @@ console.log(`Downloading APK for ${APP_ID}...`);
 ensureDir(APKS_DIR);
 
 let downloadSuccess = false;
+// Where the original came from: cache (apps/), preloaded (tools/apks/) or download.
+let source = '';
 
 /**
  * Return true if `filePath` is OK to use as-is (either no preferred
@@ -290,8 +296,32 @@ function cachedFileHasPreferredAbi(filePath) {
   }
 }
 
+/**
+ * Return true if `filePath` is not built for an older Android than the
+ * patches support (config.json `min_sdk`, opt-in per app).
+ * No floor, or a minimum that can't be read, keeps the file.
+ */
+let lastMinSdkRejection = null;
+function minSdkFloor() {
+  let config = {};
+  try { config = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'config.json'), 'utf8')); } catch { /* no config: no floor from it */ }
+  return minSdkLib.minSdkFromConfig(config, APP_ID);
+}
+function cachedFileMeetsMinSdk(filePath) {
+  const floor = minSdkFloor();
+  if (!floor) return true;
+  const { ok, sdk } = minSdkLib.checkFileMinSdk(filePath, floor, { isBundle: detectApkShape(filePath) === 'bundle' });
+  if (!ok) {
+    lastMinSdkRejection = { sdk, floor };
+    console.log(`::warning::Reused file ${path.basename(filePath)} rejected: built for an older Android (API ${sdk}+) than the patches need (API ${floor}+).`);
+  }
+  return ok;
+}
+
 // 1. Check for cached APK matching target version
-const cached = findCachedApk(APKS_DIR, TARGET_VERSION);
+// A fresh download skips the cache; the else branch below then clears APKS_DIR,
+// the stale original and any merged <appId>.apk with it.
+const cached = FRESH_DOWNLOAD ? null : findCachedApk(APKS_DIR, TARGET_VERSION);
 if (cached) {
   // Cached files survive across builds via actions/cache@v5 keyed by
   // apk-<appId>-<version>. Files written BEFORE the download-side ABI
@@ -299,15 +329,18 @@ if (cached) {
   // through this cache hit into the ABI guardrail at the end of this
   // script, hard-failing the build. Validate the cache contents the
   // same way the live downloader would.
-  if (cachedFileHasPreferredAbi(cached)) {
+  if (cachedFileHasPreferredAbi(cached) && cachedFileMeetsMinSdk(cached)) {
     console.log(`Using cached APK: ${cached} (v${TARGET_VERSION})`);
     downloadSuccess = true;
+    source = 'cache';
   } else {
-    console.log(`Discarding bad cached APK (missing ${loadPreferredArch() || 'preferred-arch'} libs) — will re-download.`);
-    try { fs.unlinkSync(cached); } catch { /* ignore */ }
+    console.log(`Discarding bad cached APK (missing ${loadPreferredArch() || 'preferred-arch'} libs, or built for too old an Android) — will re-download.`);
   }
-} else {
-  // Clear stale files in APKS_DIR (preserves nothing for this run).
+}
+if (!downloadSuccess) {
+  // Clear stale files in APKS_DIR (preserves nothing for this run). This also
+  // removes a merged <appId>.apk built from a discarded original, which would
+  // otherwise outrank the fresh download in the candidate scoring below.
   try {
     for (const f of fs.readdirSync(APKS_DIR)) {
       try { fs.unlinkSync(path.join(APKS_DIR, f)); } catch { /* ignore */ }
@@ -322,7 +355,7 @@ if (!downloadSuccess) {
     process.exit(1);
   }
 
-  const preloaded = findCachedApk(path.join(TOOLS_DIR, 'apks', APP_ID), TARGET_VERSION);
+  const preloaded = FRESH_DOWNLOAD ? null : findCachedApk(path.join(TOOLS_DIR, 'apks', APP_ID), TARGET_VERSION);
   if (preloaded) {
     // Same ABI validation as the APKS_DIR cache above. The
     // pre-downloaded file was produced by pre_download_apks.sh, which
@@ -330,7 +363,7 @@ if (!downloadSuccess) {
     // 32-bit-only APK at download time) — but the artifact cache can
     // outlive a deploy by up to 1 day (see
     // actions/upload-artifact@v7 retention-days: 1 in morphe-build.yml).
-    if (cachedFileHasPreferredAbi(preloaded)) {
+    if (cachedFileHasPreferredAbi(preloaded) && cachedFileMeetsMinSdk(preloaded)) {
       console.log(`Using pre-downloaded APK from check-versions: ${preloaded} (matches v${TARGET_VERSION})`);
       fs.copyFileSync(preloaded, path.join(APKS_DIR, path.basename(preloaded)));
       // Mark success and skip the unified-downloader fallback below,
@@ -340,8 +373,10 @@ if (!downloadSuccess) {
       // output and patch_apk.sh fails with "Required env var APK is
       // empty." (see exp-3 report on run 31908351240).
       downloadSuccess = true;
+      source = 'preloaded';
     } else {
-      // Preloaded file exists but is missing the preferred arch's libs.
+      // Preloaded file exists but is missing the preferred arch's libs, or is
+      // built for an older Android than the patches support.
       // Discard it and fall through to the unified-downloader (which
       // has its own ABI validation + fallback chain).
       console.log(`Discarding bad pre-downloaded APK — will re-download via unified-downloader.`);
@@ -358,12 +393,23 @@ if (!downloadSuccess) {
     if (dl.ok) {
       console.log(`unified-downloader succeeded: ${JSON.stringify(dl.result)}`);
       downloadSuccess = true;
+      source = 'download';
     } else {
       console.log(`unified-downloader failed: ${dl.error}`);
+      lastDownloaderError = dl.error;
       if (MANUAL_URL) {
         console.log('Trying manual URL fallback...');
-        if (downloadWithCurl(MANUAL_URL, APKS_DIR, APP_ID)) {
+        const manualFile = downloadWithCurl(MANUAL_URL, APKS_DIR, APP_ID);
+        if (manualFile && cachedFileMeetsMinSdk(manualFile)) {
           downloadSuccess = true;
+          source = 'download';
+        } else if (manualFile) {
+          try { fs.unlinkSync(manualFile); } catch { /* ignore */ }
+          if (lastMinSdkRejection) {
+            lastDownloaderError = minSdkLib.wrongBuildMessage({
+              appId: APP_ID, version: TARGET_VERSION, rejectedSdks: [lastMinSdkRejection.sdk], floor: lastMinSdkRejection.floor, arch: loadPreferredArch() || 'arm64-v8a',
+            });
+          }
         }
       }
     }
@@ -371,7 +417,13 @@ if (!downloadSuccess) {
 }
 
 if (!downloadSuccess) {
-  console.error(`::error::Could not download requested version ${TARGET_VERSION} for ${APP_ID}`);
+  // The downloader's own error, or, if it was killed before printing one, rebuilt from its [min-sdk] log lines.
+  const wrongBuild = wrongBuildAnnotation(lastDownloaderError)
+    || wrongBuildAnnotation(wrongBuildFromStderr(lastDownloaderStderr, { appId: APP_ID, version: TARGET_VERSION, arch: loadPreferredArch() }));
+  if (wrongBuild) console.error(wrongBuild);
+  const reasons = require('./failure-reasons').downloadReasons(lastDownloaderStderr);
+  console.error(`::error::Could not download requested version ${TARGET_VERSION} for ${APP_ID}`
+    + (reasons.length ? `. ${reasons.join('; ')}.` : ''));
   process.exit(1);
 }
 const effectiveTargetVersion = TARGET_VERSION;
@@ -392,7 +444,6 @@ for (const file of fs.readdirSync(APKS_DIR)) {
 let apkCandidate = findPackageCandidate(APKS_DIR);
 if (!apkCandidate) {
   console.error(`::error::No package downloaded for latest Morphe-supported version ${effectiveTargetVersion} for ${APP_ID}.`);
-  console.error(`All compatible versions (for reference): ${TARGET_VERSIONS}`);
   process.exit(1);
 }
 if (!fs.existsSync(apkCandidate)) {
@@ -424,6 +475,7 @@ const bundleInDir = findBundleInDir(APKS_DIR);
 if (
   apkCandidate.endsWith('.apk') &&
   bundleInDir &&
+  bundleInDir !== apkCandidate &&
   preferredArchEarly &&
   !apkHasNativeLibsForArch(apkCandidate, preferredArchEarly)
 ) {
@@ -435,6 +487,29 @@ if (
     `Switching to bundle ${path.basename(bundleInDir)} for universal merge.`,
   );
   apkCandidate = bundleInDir;
+}
+
+// 6c. The original must be signed by the app's developer
+//     (src/download/signer.js). Checked before any merge, because the
+//     merged APK is unsigned. A cached, unsigned <appId>.apk is this
+//     builder's own merge of a bundle from an earlier build: then the
+//     bundle it came from is checked and merged again. Only an unsigned
+//     file gets that second chance; a wrong signer always fails.
+try {
+  try {
+    checkSigner(apkCandidate, APP_ID, { version: effectiveTargetVersion });
+  } catch (error) {
+    const bundle = findBundleInDir(APKS_DIR);
+    if (!(error instanceof UnsignedApkError) || path.basename(apkCandidate) !== `${APP_ID}.apk` || !bundle) throw error;
+    console.log(`${path.basename(apkCandidate)} is an earlier merge (unsigned); checking the bundle and merging it again.`);
+    checkSigner(bundle, APP_ID, { version: effectiveTargetVersion });
+    // Patch only what was checked: drop the cached merge and merge the bundle again below.
+    fs.unlinkSync(apkCandidate);
+    apkCandidate = bundle;
+  }
+} catch (error) {
+  console.error(`::error::Signature check failed: ${error.message}`);
+  process.exit(1);
 }
 
 // 7. If the candidate is an APK without classes.dex, try to swap to a
@@ -482,7 +557,7 @@ if (isSplitPackageFile(apkCandidate)) {
     console.log('Validating merged APK version...');
     const mergedVersion = readApkVersion(outApk);
     console.log(`::debug::Merged APK version: ${mergedVersion} (expected: ${effectiveTargetVersion})`);
-    if (mergedVersion && mergedVersion !== effectiveTargetVersion) {
+    if (mergedVersion && !versionMatches(mergedVersion, effectiveTargetVersion)) {
       console.error(`::error::Merged APK has wrong version: ${mergedVersion} (expected ${effectiveTargetVersion})`);
       process.exit(1);
     }
@@ -500,7 +575,7 @@ if (isSplitPackageFile(apkCandidate)) {
     let archiveContents = '';
     try {
       const probe = spawnSync('unzip', ['-Z1', apkCandidate], {
-        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
       });
       if (probe.status === 0) archiveContents = probe.stdout.split('\n').filter(Boolean).join(' ');
     } catch { /* ignore */ }
@@ -562,5 +637,10 @@ try {
   process.exit(1);
 }
 setOutput('apk', finalApk);
-setOutput('version', identity.version);
+setOutput('source', source);
+// Name the build by the version the patches asked for. An APK whose
+// versionName adds a label (Gboard's "...-release-arm64-v8a") would
+// otherwise get a release tag the up-to-date check never finds, so the app
+// would rebuild on every run.
+setOutput('version', versionMatches(identity.version, effectiveTargetVersion) ? effectiveTargetVersion : identity.version);
 console.log(`Downloaded ${APP_ID} → ${finalApk} (v${identity.version})`);

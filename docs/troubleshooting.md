@@ -8,6 +8,22 @@ This document mirrors and expands the "Common failures" section of `AGENTS.md`. 
 
 If a failure you see is not listed here, capture a redacted workflow log and file an issue with the `bug-report.yml` template.
 
+## Google Play exact-version lookup fails
+
+**Symptom:** `[goopdl] ...; trying existing sources`, an unavailable optional downloader, or a rejected package/version/ABI.
+
+**Cause:** Play may not retain the requested build, metadata discovery may be blocked, the optional installer may have failed, or the delivered variant may not match. Verified stock ARM64 codes are a fast path, not a complete historical catalogue.
+
+**Fix:** keep the existing fallbacks enabled. Unmapped versions use exact-release/architecture metadata discovery (APKMirror first, then APKPure's listing for ARM64), then an explicit requested version name if discovery fails or Play can't deliver the discovered code. Do not switch to an implicit latest download, derive stock codes from patched APKs, or disable integrity/version/ABI checks. Inspect the final provider outcome: a goopdl warning alone is not a failed app build. Never publish `tools/goopdl-home/`, authentication logs or signed delivery URLs.
+
+## APKMirror Cloudflare block / missing download button
+
+**Symptom:** `APKMirror Cloudflare block (HTTP 403)` or no download button on a page titled "Just a moment" / "Attention Required".
+
+**Cause:** the browser received a challenge, not necessarily an app variant page. A blocked page does not prove the requested version or ARM64 variant is absent.
+
+**Fix:** use the installed full Chromium (`channel: chromium`) and the shared warmed browser context with its matching Chrome user-agent. The helper tracks main-frame document responses, allowing an automatic 403 → 200 challenge recovery without reloading. Normal-looking HTTP errors still fail; genuine 404/500 and 429 do not trigger a challenge retry. Persistent challenges get at most one retry, with status preserved. Browser navigation and curl HTML requests share a Linux `flock` gate on the same runner: 1.5-second spacing after each operation and a 45-second lock acquisition timeout. HTTP 429 sets shared cooldown; Retry-After seconds or HTTP-date is honored in full without sleeping through the delay (invalid/missing: 30 seconds, minimum cooldown: 1.5 seconds). Extremely large numeric delays saturate at the largest safe timestamp rather than overflow or allow an early retry. During cooldown, subsequent same-origin paths fail before requesting, including fresh browser sessions. Parallel providers remain available. `pre_download_apks.sh` creates and cleans timestamp-only job temp state via `APKMIRROR_PACING_DIR`; standalone callers use workspace-keyed runner/temp state. Different runners do not coordinate. Verify the exact release and architecture-specific variant in a browser; multiple variants may exist for one version. Cloudflare may still block a runner IP, so retain Google Play/APKPure/API fallbacks. Share only redacted status/title diagnostics, never cookies or signed URLs.
+
 ---
 
 ## `Chosen APK has no classes.dex`
@@ -30,20 +46,39 @@ The downloader now uses content-based split-package detection (`detectApkShape` 
 
 ---
 
+## A patch fails on the input APK's `META-INF`
+
+**Symptom:** `morphe-desktop patch` aborts on a bundle-sourced app with a patch that reads the original APK's metadata, for example:
+
+```
+ERROR: Patching aborted: Patching failed: Patch "Disable analytics" failed: The patch
+"Disable analytics" depends on "Spoof signature", which raised an exception
+Caused by: PatchException: Expected one AliExpress signing certificate entry
+  at ...aliexpress.misc.signin.SigningDataPatchKt.signingDataPatch$lambda$0$0(SigningDataPatch.kt:17)
+```
+
+or `META-INF not found in the input APK` from `iiec`'s `BypassSignatureCheckPatch`.
+
+**Cause:** the APKEditor merge used to pass `-clean-meta`, which deletes the bundle's whole `META-INF` directory. Patches that read the original APK's metadata then find nothing. Only bundle-sourced apps were affected — a monolithic APK skips the merge entirely.
+
+**Fix:** none needed on current `main`; the merge keeps `META-INF` (see `apkeditorMergeArgs` in `src/download/merge-args.js`). If you see this on an older checkout, update, or drop `-clean-meta` from the merge argv. Keeping the directory makes the original metadata available to patches; `create-release` later signs the patched APK with `apksigner`, replacing old signature entries, and verifies the result before publication.
+
+A patch can still fail for its own reasons after this. If the error names a resource or method rather than `META-INF`, it is a patch-side problem — reproduce against the unmerged `base.apk` from the bundle to tell the two apart, and report it to the patch repository.
+
+---
+
 ## `Wrong version of key store` / `keystore password was incorrect`
 
-**Symptom:** the `Patch and sign ${{ matrix.name }} with morphe-desktop` step fails with `Couldn't decrypt keystore — wrong password or alias` from morphe-desktop, with the underlying Java stack trace typically `java.io.IOException: keystore password was incorrect` at `sun.security.pkcs12.PKCS12KeyStore.engineLoad` (PKCS12) or `BadPaddingException` deep down.
+**Symptom:** the `Sign APKs` step of `create-release` fails with `No KEY_ALIAS set and no alias could be read`, or `apksigner` reports `keystore password was incorrect` or a `BadPaddingException`.
 
-**Cause:** wrong keystore password, **or** the key password differs from the keystore password and only the keystore password is set as a secret, **or** the keystore is in a format morphe-desktop does not accept.
-
-`patch_apk.sh` always passes `--keystore-password` (store password), `--keystore-entry-password` (entry password — defaults to the store password when `KEY_PASSWORD` is unset), and `--keystore-entry-alias` (defaults to the keystore's first alias detected via `keytool -list` when `KEY_ALIAS` is unset). The previous version omitted those flags and trusted morphe-desktop's defaults; those defaults are hardcoded to `"Morphe"` in v1.14.0 (`PatchCommand.kt:215`/`221`), so any third-party keystore hit a hardcoded legacy alias/password that does not match. The flags are now passed unconditionally for that reason.
+**Cause:** wrong keystore password, **or** the key password differs and only the keystore password is set, **or** the keystore format is not one `apksigner` reads.
 
 **Fix:**
 
 - Confirm `KEYSTORE_PASSWORD` matches the password used when the keystore was generated.
-- If the key password differs, set `KEY_PASSWORD` to the key-specific password (and leave `KEYSTORE_PASSWORD` for the keystore). `patch_apk.sh` falls back to `KEYSTORE_PASSWORD` for the entry when `KEY_PASSWORD` is unset — matches the old `keytool -srckeypass`-defaults-to-`-srcstorepass` behavior.
-- If your keystore has multiple aliases and you want a non-first one, set `KEY_ALIAS` explicitly. `patch_apk.sh` detects the first alias via `keytool -list -keystore <file> -storepass:env KEYSTORE_PASSWORD` when `KEY_ALIAS` is unset.
-- morphe-desktop's `patch --keystore` accepts PKCS12 / JKS / BKS and auto-detects the format from file contents (not extension). If your keystore is in another format, convert it locally before base64-encoding:
+- If the key password differs, set `KEY_PASSWORD` to the key-specific password. `sign_apks.sh` falls back to `KEYSTORE_PASSWORD` when it is unset.
+- If your keystore has multiple aliases and you want a non-first one, set `KEY_ALIAS`. `sign_apks.sh` otherwise uses the first alias from `keytool -list`.
+- `apksigner` reads PKCS12 and JKS keystores. If yours is in another format, convert it locally before base64-encoding:
 
   ```bash
   base64 -d keystore.b64 > /tmp/test.keystore
@@ -72,6 +107,16 @@ The pre-download step also passes the per-app `.mpp` directly to `morphe-desktop
 
 ---
 
+## Raw patch metadata is missing or lists only patch names
+
+A raw `patches-list.json` 404 does not by itself mean the app is unsupported. The resolver tries metadata on the same release and, when compatibility is still unavailable (including arrays of string names), derives it from that release's verified MPP using the configured verified CLI. Logs report `raw`, `release`, or `mpp` provenance and the exact tag. The initial preflight reports `deferred` rather than unsupported; the post-download validation must finish successfully before filtering releases or fetching APKs.
+
+Release assets are fetched through the REST asset endpoint first and the public download URL second, so a `github.com/.../releases/download/` outage (observed as HTTP 504) doesn't stop metadata resolution. A `[metadata] release asset ... API route failed` line means the first route failed and the second was tried. If both fail, resolution stops; an unavailable asset is never treated as missing.
+
+A missing release, malformed JSON/schema, HTTP 401/403/429, exhausted transport retries, missing asset digest, SHA mismatch, incompatible CLI, or unexpected CLI text output stops fallback. Check the exact configured patch pin and CLI release; do not replace the requested release with latest or bypass integrity checks. Standalone sync logs a warning and preserves existing choices on resolution failure.
+
+For generated metadata, `No compatible version for enabled patches` means the enabled/default patch intersection is empty, or every selected patch is unrestricted without an exact `pin_version`. Check explicit opt-ins and exclusions in `patches.json`. Experimental-only compatibility is not unrestricted and never supplies an auto-selected version. Full version suffixes must be preserved through every phase.
+
 ## `java.lang.NoSuchMethodError: ...BytecodePatchBuilder.extendWithAll(Supplier)` during `list-versions`
 
 **Symptom:** the `Compat probe` step fails with a `NoSuchMethodError`, `NoClassDefFoundError`, `IncompatibleClassChangeError`, `VerifyError`, or `LinkageError` referencing a morphe-patcher class.
@@ -81,7 +126,7 @@ The pre-download step also passes the per-app `.mpp` directly to `morphe-desktop
 The repo defends against this in three layers:
 
 1. **No jar caching.** `download_morphe_tools.sh` and `fetch_morphe_tools.sh` both `rm -f` and re-download `morphe-desktop.jar` on every run, because `actions/cache@v5` only saves on a miss — a restore would otherwise silently put a stale jar back into `tools/`.
-2. **Compat probe.** Runs `list-versions` per app right after the jar download and classifies stderr for these specific error classes. Emits an actionable `::error::` ("bump cli or pin each affected app to an older patch tag") instead of waiting 30 minutes for the matrix to surface the same crash.
+2. **Compat probe.** Runs `list-versions` per app right after the jar download and classifies stderr for these specific error classes. Emits an actionable `::error::` ("bump cli or pin each affected app to an older patch tag") instead of waiting 30 minutes for the matrix to surface the same crash. A failing app is dropped so the others still build, and `report-compat-failures` turns the run red naming it. The step itself fails only on a config-level error or when no app passes.
 3. **Implementation-Version check.** Both download scripts verify the jar's `Implementation-Version` from `META-INF/MANIFEST.MF` matches `CLI_VERSION` after download, so a partial download or wrong tag is caught at the source.
 
 **Fix:**
@@ -97,13 +142,15 @@ The repo defends against this in three layers:
 
 ## APK download fails / `No APK could be downloaded`
 
+The run's `Could not download` annotation lists why each source failed.
+
 **Symptom:** the `Download supported APK` step fails with `No APK could be downloaded` or hangs on Cloudflare 403s from APKMirror.
 
 **Cause:** Cloudflare rate-limiting on APKMirror, transient APKMirror-API outage, or an invalid `apkmirror_path` slug.
 
 **Fix:**
 
-1. Re-run the workflow. APKMirror rate-limits clear within minutes.
+1. Re-run the workflow. Allow the reported cooldown to expire; runner-IP blocks may persist.
 2. Verify `apkmirror_path` slugs in `config.json` `patch_repos` are still valid by visiting `https://www.apkmirror.com/apk/<apkmirror_path>/all-versions/` in a browser. Sofascore's slug changed from `soccer-scores-and-sports-livescore-sofascore` (deprecated) to `sofascore-live-sports-scores`; keep the current slug in `config.json`.
 3. The `resolveApkmirrorReleaseSlugViaChromium` helper covers the `/all-versions/` 403 case — if it is not engaging, file an issue with the workflow run URL.
 4. Set `APKMIRROR_API_USER` and `APKMIRROR_API_PASS` as repository secrets to skip the Playwright fallback entirely (faster, more reliable).
@@ -123,6 +170,14 @@ The repo defends against this in three layers:
 3. The preflight step (`preflight-apps.js`) catches this earlier in `check-versions` and is the source of truth — the pre-download error is a fallback.
 
 ---
+
+## `update-patches` fails with "Could not rebase" or "Could not push"
+
+**Symptom:** the `Commit if changed` step of `update-patches.yml` ends with one of those errors.
+
+**Cause:** other commits reached the branch while the sync ran. Rejected pushes are rebased and retried up to five times, but a conflict in the generated files, or five rejections, stops the job without changing the branch.
+
+**Fix:** re-run `update-patches.yml` with `workflow_dispatch`; it starts again from the latest commit.
 
 ## `update-patches` says "No new patch repos; skipping sync" after moving an app's `repo` in `config.json`
 
@@ -152,8 +207,7 @@ The repo defends against this in three layers:
 | Sofascore | `^sofascore` | `^sofascore-v.*\.apk$` |
 | Twitch | `^twitch` | `^twitch-v.*\.apk$` |
 | NZB360 | `^nzb360` | `^nzb360-v.*\.apk$` |
-| AIDA64 | `^aida64` | `^aida64-v.*\.apk$` |
-| Mimo | `^mimo` | `^mimo-v.*\.apk$` |
+| Flightradar24 | `^flightradar24` | `^flightradar24-v.*\.apk$` |
 
 A missing APK filter (or one that lacks the `-v` infix) causes Obtainium to skip every release.
 
@@ -169,6 +223,16 @@ A missing APK filter (or one that lacks the `-v` infix) causes Obtainium to skip
 
 ---
 
+## `is the base APK of a split app` during download
+
+**Symptom:** a download attempt fails with `Downloaded APK <file> is the base APK of a split app: it has no native libraries and its manifest requires an ABI split`, and the downloader moves on to the next source.
+
+**Cause:** the source served only `base.apk` of a split app as a plain APK. Its native libraries live in the ABI split it left out, so the APK installs on no device. APKPure does this for Discord: its XAPK has no arm64-v8a split, and its "APK" is the bare base.
+
+**Fix:** none needed if a later source succeeds. If none does, supply a full bundle (APKMirror `.apkm`) for that version. The check reads the manifest's `requiredSplitTypes`; a plain APK with no libraries and no required ABI split (a pure-Java app) is still accepted.
+
+---
+
 ## `VERSION MISMATCH: expected <ver>, got undefined` from `downloadWithUrl`
 
 **Symptom:** the post-download version check fails with `expected <ver>, got undefined` even though the download itself succeeded.
@@ -176,6 +240,8 @@ A missing APK filter (or one that lacks the `-v` infix) causes Obtainium to skip
 **Cause:** `aapt dump badging` cannot parse a split-package URL (the downloader hardcodes the saved filename to `.apk` regardless of URL path), so the version check on the outer zip-of-zips fails.
 
 **Fix:** the downloader now skips the aapt check on bundles (`detectApkShape(outputPath) === 'bundle'`) and lets the post-merge step verify the inner `base.apk`'s `versionName`. Sofascore's arm64-v8a variant from APKPure is a `.xapk` URL — this path lets the 57 MB arm64-v8a variant win over the 93 MB universal.
+
+The message now reports the version aapt found and the validator's reason, for example `VERSION MISMATCH: expected 20.44.38, got 99.99.99 (version mismatch: got 99.99.99, wanted 20.44.38)`; `got unknown (aapt not available - cannot validate version)` means the check could not run, not that the APK is wrong. Older builds printed `got undefined` for every failure.
 
 If you see this error after upgrading, your saved file may not be the bundle shape expected — file an issue with the `download-resolver-failure.yml` template.
 
@@ -189,13 +255,9 @@ If you see this error after upgrading, your saved file may not be the bundle sha
 
 **Fix:**
 
-1. Manually delete the offending release tag:
+1. Run **Build Morphe-patched apps** manually on the intended branch. Tick **force** (or name the app in **apps**) to rebuild even when the release tag already exists; no release deletion is required.
 
-   ```bash
-   gh release delete <app>-v<apk>-<patches>
-   ```
-
-2. Re-run the workflow. The next scheduled run will rebuild it.
+2. Check `build-inputs.json` and the completion marker in the release notes. Scheduled runs skip only complete releases with matching inputs; missing/stale provenance causes rebuilding.
 
 3. If the issue is a mismatch between `list-versions` and the actual APKMirror release page, set `pin_version` on that app to lock the build to the desired APK version.
 
@@ -253,6 +315,24 @@ The HEAD probe will not run on any non-https URL — even a tampered cache file 
 
 ---
 
+## `Not published: <apps>` from `create-release`
+
+One app's upload failed; the others were published. Use **Re-run failed jobs**: uploads overwrite, so apps already published are unaffected.
+
+## `Patch settings for "<name>" would also switch on a same-named patch` / `A patch setting ... was not applied`
+
+**Cause:** `patch_options` in `config.json`. The first means passing `-e` for the patch's settings would also switch on another patch with the same name (any case) that is off by default, often a universal one, because morphe-desktop's `-e` acts on every patch of that name. The second means morphe-desktop logged `Could not set option` for a setting: the key doesn't exist for that patch, or the value has the wrong type or was rejected.
+
+**Fix:** for the first, remove the settings, or turn the same-named patch on in `patches.json` if you want it. For the second, check the key and value against the patch's options (`morphe-desktop list-patches --with-options`) and correct them in `patch_options`.
+
+## A patch fails to match a fingerprint on an app version it supports
+
+`Failed to match the fingerprint` in the patch step, for a version the patches list as supported.
+
+**Cause:** an app can ship two different files under the same versionName and versionCode (say a Google Play copy and an APKPure copy, differing in obfuscation). If the cached original is the one the patches don't match, every run fails the same way.
+
+**What the builder does:** if the original came from the `apk-<appId>-<version>-*` cache, it downloads a fresh one and patches again. The retry skips the APK cache, the pre-downloaded files and the remembered or listed download URLs, but the sources tried first (Google Play by build, APKPure exact build) still run: if one of those served the bad file, the retry gets the same file and fails closed (the run fails with an error saying so; the patches, not the cache, are the likely cause). Pin another version or wait for a patch update. After a successful retry the run is green with a notice, though the first patch attempt shows an error. The fresh file is saved as a newer cache entry, so the next run starts from it (also when the retry fails). Cache keys changed to `apk-<appId>-<version>-<run_id>-<run_attempt>`, so each app downloads its original once after this upgrade.
+
 ## Reporting a new failure
 
 If you hit a failure not listed here:
@@ -267,15 +347,49 @@ For downloader-specific failures, use the `download-resolver-failure.yml` templa
 
 The final selected or merged APK must expose the configured package ID and exact
 target `versionName` through `aapt`/`aapt2`. Unreadable metadata fails the build.
+A label after the version number is allowed, because some apps add one: Gboard's
+`18.5.4.993608717-release-arm64-v8a` matches `18.5.4.993608717`, and Discord's
+`351.11 - Stable` matches `351.11`. The number must still match in full, and a
+test-build label such as `-beta2` or ` rc1` is rejected
+(`src/download/version-match.js`). The release is named by the target version.
 Delete a stale app APK cache if it contains another package or an invalid file;
 check the upstream source before retrying. Two-part versions such as `24.3` are
 supported. Bundles containing inner APKs are merged even when saved as `.apk` or
 when their outer archive contains `AndroidManifest.xml`.
 
-The patch command must create its declared output. Directory scans cannot replace
-missing output with another APK. Android build-tools `apksigner verify` checks the
-result before it is uploaded. Signing secrets are supplied only to keystore decode
-and patch/sign steps; downloader processes do not receive them.
+The patch command must create its declared unsigned output. Directory scans cannot
+replace missing output with another APK. The separate `create-release` job signs
+it and runs Android build-tools `apksigner verify` before publication. Signing
+secrets are supplied only to that job's signing step; download and patch jobs do
+not receive them.
+
+## `Signature check failed`
+
+Before patching, the original APK's signing certificate is compared with the
+SHA-256 fingerprints listed for the app in `.github/scripts/apk-signers.json`
+(`src/download/signer.js`). The digest is the SHA-256 of the certificate that
+apksig verified (`src/download/SignerDigests.java`, run with Java and build-tools'
+`apksigner.jar`), never text from apksigner's output. In a bundle, every APK is
+checked (the base and every split), before the merge; the message names the one
+that failed. Apps that aren't
+listed aren't checked. Their notice, and the job summary, give the APK's signer as
+an entry ready to paste into `apk-signers.json`; compare the digest with APKMirror's
+"APK certificate fingerprints" first, because it comes from the same download.
+
+- **`is signed by <digest>, not by <app>'s developer`:** the source served an APK
+  signed by someone else, which usually means a modified APK. Don't patch it: delete
+  the app's APK cache and let another source supply it. If the developer really did
+  add a new key (check the "APK certificate fingerprints" on APKMirror), add the new
+  fingerprint to the app's `sha256` list.
+- **`apksig could not verify`:** the APK has no valid signature. A cached
+  `<appId>.apk` left by an earlier merge is expected to be unsigned; when its bundle
+  is still in the cache, that bundle is checked and merged again instead. Any other
+  unsigned original fails.
+- **`apksigner.jar not found`:** Android build-tools aren't on `PATH`. `install_aapt.sh`
+  adds them; check that step ran.
+- **`java not found`, `SignerDigests failed` or `unexpected output from SignerDigests`:**
+  the runner can't run the helper. It needs Java 21 (`setup-java`) before the
+  download step. These fail the app as a runner fault, not as an unsigned APK.
 
 ## Runner setup and URL caches
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const { withApkmirrorPacing } = require('./apkmirror-pacing');
 
 /**
  * Unified APK Downloader
@@ -16,9 +17,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFile, spawn } = require("child_process");
 const { chromium } = require("playwright");
-const os = require("node:os");
 const cheerio = require('cheerio');
-const { validateDownloadedApkAbi } = require('./apk-abi-validator');
+const { downloadWithGoopdl } = require('./goopdl-downloader');
+const { openApkmirror, navigateApkmirror, extractVersionCode } = require('./apkmirror-browser');
+const { ABI_MISMATCH, validateDownloadedApkAbi } = require('./apk-abi-validator');
 const { detectApkShape } = require('./apk-selection');
 // Network-independent URL/auth helpers extracted to a pure module so
 // they can be unit-tested without standing up the downloader. The
@@ -37,13 +39,17 @@ const { collectCookies } = require('../../src/download/cookies');
 const {
   getCachedUrl,
   saveCachedUrl,
+  removeCachedUrl,
   cleanupOldUrls,
 } = require('../../src/download/cache');
 const { loadConfig, loadExistingUrl } = require('../../src/download/config');
 const { parseArgs } = require('../../src/download/cli-args');
 const { validateApkVersion } = require('../../src/download/aapt');
 const { findApkFile } = require('../../src/download/scan');
-const { pickSmallestMatchingVariant } = require('../../src/download/apkeep-variant');
+const { listMatchingVariants, pickSmallestMatchingVariant, remainingMatchingVariants, zipCentralDirNames, hasArchSplit, rankVariantsByArch, variantKey, buildCodeOf, exactBuildOf, versionCodeOf } = require('../../src/download/apkeep-variant');
+const { inferReleaseUrl } = require('../../src/download/release-slug');
+const apkpureExact = require('../../src/download/apkpure-exact');
+const minSdkLib = require('../../src/download/min-sdk');
 
 // Source priority for the resolver fallback chain. Higher = preferred.
 // This is the single source of truth for the order in which APK sources
@@ -81,6 +87,9 @@ const TIMEOUTS = {
   sourceResolve:      60_000,   // per-source timeout for parallelResolveSources.
   commandDefault:    120_000,   // runCommand fallback when no override given.
   playwrightDownload:120_000,   // page.waitForEvent('download') ceiling.
+  apkpureVariants:   150_000,   // all of APKPure's other variants of one version, together.
+  totalDownload:     540_000,   // download(): best effort, no new step after this once a build was rejected (the caller kills at 600 s).
+  minStepRemaining:   30_000,   // ...and none is started with less than this left.
 };
 
 /**
@@ -126,7 +135,17 @@ function getApkmirrorPath(packageId) {
  * the slug (e.g. `2.0.2` vs `2-0-2-rc0`), we widen the selector to
  * common pre-release suffixes before giving up.
  *
- * Falls back to `buildReleasePageUrl(apkmirrorPath, version)` on network
+ * `/all-versions/` only lists the newest releases (about ten), so an
+ * often-updated app's supported version can be missing from it. Then the
+ * release name is inferred from the listed releases (`inferReleaseUrl` in
+ * `src/download/release-slug.js`), e.g. LinkedIn's
+ * `linkedin-community-network-<ver>-release` under `linkedin/linkedin-linkedin`.
+ * Like the path-slug fallback below it is a guess. A distinct inferred URL
+ * gets one bounded existence check; HTTP 404 retains the path-slug fallback.
+ * Other probe errors propagate so a block is not mistaken for a missing page.
+ * The APK still goes through the usual validation.
+ *
+ * Falls back to `buildReleasePageUrl(apkmirrorPath, version)` on listing network
  * / parse errors so the existing path-slug contract still works for
  * apps whose release slug matches the path slug (YouTube, YT Music,
  * Reddit, …).
@@ -137,12 +156,8 @@ function getApkmirrorPath(packageId) {
  * @returns {Promise<string>} Absolute release-page URL
  */
 async function resolveApkmirrorReleaseSlug(apkmirrorPath, version, opts = {}) {
-  // Cloudflare's bot edge blocks BOTH Node fetch and curl from the
-  // GitHub Actions runner's outbound IP block on /all-versions/
-  // (HTTP 403). Chromium's TLS fingerprint passes; when Playwright is
-  // already running, reuse its page for this scrape. Curl from a local
-  // dev machine has a different fingerprint and sails through, so the
-  // curl default still works for local runs.
+  // Reuse the warmed browser when available; curl remains the standalone
+  // HTML path. Either transport may still be blocked by the runner's IP.
   const page = opts.page;
   const fetchImpl = opts.fetchImpl || apkmirrorFetch;
   const cheerioImpl = opts.cheerioImpl || cheerio;
@@ -153,17 +168,13 @@ async function resolveApkmirrorReleaseSlug(apkmirrorPath, version, opts = {}) {
   // the live HTML always emits lowercase for the path components we
   // observe in /all-versions/.
   const tailCandidates = apkmirrorReleaseTailCandidates(version);
+  const fallback = buildReleasePageUrl(apkmirrorPath, version);
+  let inferred;
 
   try {
     let html;
     if (page) {
-      const resp = await page.goto(listUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      if (!resp || !resp.ok()) {
-        throw new Error(`page.goto HTTP ${resp ? resp.status() : 'no response'}`);
-      }
-      // The anti-bot challenge resolves itself and reloads the real page;
-      // scraping before that yields a DOM without any release links.
-      await waitForPageContent(page, 'a[href$="-release/"]');
+      await navigateApkmirror(page, listUrl);
       html = await page.content();
     } else {
       // codeql[js/file-access-to-http] reason: listUrl is APKMirror's
@@ -176,7 +187,7 @@ async function resolveApkmirrorReleaseSlug(apkmirrorPath, version, opts = {}) {
         },
       });
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+        throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
       }
       html = await response.text();
     }
@@ -206,49 +217,81 @@ async function resolveApkmirrorReleaseSlug(apkmirrorPath, version, opts = {}) {
       console.error(`[apkmirror-slug-resolve] ${apkmirrorPath} v${version} → ${abs}${suffixNote}`);
       return abs;
     }
-    throw new Error(
-      `No release link found ending in any of: ${tailCandidates.join(', ')}`
-    );
+    // Not listed (older than the newest releases on the page): apply the
+    // listed releases' name pattern to this version.
+    inferred = inferReleaseUrl($('a[href$="-release/"]').map((_, a) => $(a).attr('href')).get(), apkmirrorPath, version);
+    if (!inferred) throw new Error(`No release link found ending in any of: ${tailCandidates.join(', ')}`);
   } catch (err) {
+    if (err.status === 429) throw err;
     console.error(`[apkmirror-slug-resolve] ${apkmirrorPath} v${version} → fallback (${err.message})`);
-    return buildReleasePageUrl(apkmirrorPath, version);
+    return fallback;
   }
+
+  // Check only a distinct guess; a renamed app's old releases may retain the path slug.
+  if (inferred !== fallback) {
+    try {
+      if (page) {
+        await navigateApkmirror(page, inferred);
+      } else {
+        const response = await fetchImpl(inferred);
+        if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status} for inferred release`), { status: response.status });
+      }
+    } catch (err) {
+      // A blocked request or network error does not prove that the guessed page is absent.
+      if (err.status !== 404 || /Cloudflare block/.test(err.message)) throw err;
+      console.error(`[apkmirror-slug-resolve] inferred release not found → ${fallback}`);
+      return fallback;
+    }
+  }
+  console.error(`[apkmirror-slug-resolve] ${apkmirrorPath} v${version} → ${inferred} (not listed; name inferred from listed releases)`);
+  return inferred;
 }
 
 /**
- * Make a request with browser-like headers using curl subprocess.
- * Node's built-in fetch has a different TLS fingerprint that Cloudflare detects.
- * curl's TLS fingerprint matches real browsers and passes Cloudflare bot detection.
+ * Fetch HTML through the shared APKMirror origin gate using curl.
+ * Neither curl nor Chromium guarantees access through upstream challenges.
  */
 async function apkmirrorFetch(url, cookies = {}, referer = null) {
-  const execAsync = require('node:util').promisify(require('node:child_process').execFile);
-  const args = [
-    '-s', '-L', '--max-time', '30',
-    '-A', 'Mozilla/5.0 (X11; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/124.0',
-    '-H', 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-    '-H', 'Accept-Language: en-US,en;q=0.9',
-    '-H', 'DNT: 1',
-    '-w', '\n%{http_code}',
-  ];
-  if (referer) args.push('-H', `Referer: ${referer}`);
-  if (Object.keys(cookies).length > 0) {
-    args.push('-H', `Cookie: ${Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ')}`);
-  }
-  args.push(url);
+  return withApkmirrorPacing(async gate => {
+    const execAsync = require('node:util').promisify(require('node:child_process').execFile);
+    const args = [
+      '-s', '-L', '--proto', '=https', '--proto-redir', '=https', '--max-time', '30', '-D', '-',
+      '-A', 'Mozilla/5.0 (X11; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/124.0',
+      '-H', 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+      '-H', 'Accept-Language: en-US,en;q=0.9',
+      '-H', 'DNT: 1',
+      '-w', '\n%{http_code}',
+    ];
+    if (referer) args.push('-H', `Referer: ${referer}`);
+    if (Object.keys(cookies).length > 0) {
+      args.push('-H', `Cookie: ${Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ')}`);
+    }
+    const target = new URL(url);
+    if (target.protocol !== 'https:' || target.hostname !== 'www.apkmirror.com' || target.username || target.password || target.port) throw new Error('Invalid APKMirror URL');
+    args.push('--', target.href);
 
-  const { stdout: output } = await execAsync('curl', args, { timeout: 35000, maxBuffer: 10 * 1024 * 1024, encoding: 'utf8' });
-  const lastNewline = output.lastIndexOf('\n');
-  const statusCode = parseInt(output.slice(lastNewline + 1).trim(), 10);
-  const body = output.slice(0, lastNewline);
+    const { stdout: output } = await execAsync('curl', args, { timeout: 35000, maxBuffer: 10 * 1024 * 1024, encoding: 'utf8' });
+    const lastNewline = output.lastIndexOf('\n');
+    const statusCode = parseInt(output.slice(lastNewline + 1).trim(), 10);
+    let body = output.slice(0, lastNewline);
+    let retryAfter;
+    while (/^HTTP\/\S+ \d{3}/.test(body)) {
+      const end = body.search(/\r?\n\r?\n/);
+      if (end < 0) break;
+      retryAfter = body.slice(0, end).match(/^retry-after:\s*(.+)$/im)?.[1]?.trim();
+      body = body.slice(end).replace(/^\r?\n\r?\n/, '');
+    }
+    if (statusCode === 429) await gate.cooldown(retryAfter);
 
-  if (statusCode >= 400) throw new Error(`HTTP ${statusCode} for ${url}`);
+    if (statusCode >= 400) throw Object.assign(new Error(`HTTP ${statusCode} for ${url}`), { status: statusCode });
 
-  return {
-    text: async () => body,
-    headers: { getSetCookie: () => [] },
-    ok: statusCode < 400,
-    status: statusCode,
-  };
+    return {
+      text: async () => body,
+      headers: { getSetCookie: () => [] },
+      ok: statusCode < 400,
+      status: statusCode,
+    };
+  });
 }
 
 // getCachedUrl / saveCachedUrl / cleanupOldUrls now live in
@@ -331,42 +374,20 @@ async function verifyUrl(url) {
 }
 
 /**
- * Query APKPure's backend protobuf for every XAPK variant URL of a
- * given package, returning the arm64-v8a variant URL specifically.
+ * APKPure's version listing for a package (the protobuf body that
+ * resolveApkeepVariant and the Google Play build-number lookup read).
  *
- * Background: apkeep's regex on APKPure's protobuf response captures
- * the FIRST XAPKJ URL — always the universal variant. For apps that
- * ship arm64-v8a-only xapks (Sofascore, Reddit, etc.), the universal
- * bundle's splits may only contain armeabi-v7a libs, leading to
- * post-merge ABI guardrail failures. Quoting the analysis outlined in
- * the header comment: APKPure's protobuf contains three XAPK URLs per
- * version (universal, arm64-v8a, armeabi-v7a), ordered by descending
- * size. The smallest variant is the arm64-v8a-only build.
- *
- * The download URL itself isn't parsable for arch — we have only the
- * size signal. We pick the smallest of the three matching URLs and
- * trust the size ordering. For Sofascore 26.07.27:
- *   universal     93_044_062 bytes
- *   arm64-v8a      57_302_642 bytes  ← smallest
- *   armeabi-v7a    89_218_647 bytes
- *
- * If the size heuristic ever fails (e.g. a future arm64-v8a bundle
- * bigger than armeabi-v7a), the fallback path through `apkeep` still
- * returns the universal variant — the build will fail at the ABI
- * guardrail with a clear "arm64-v8a libs missing" error rather than
- * silently shipping a wrong-arch APK.
- *
- * @param {string} packageId - Package ID (e.g. "com.sofascore.results")
- * @param {string} version - Version to resolve (e.g. "26.07.27")
- * @returns {Promise<string>} Direct download URL for the arm64-v8a variant
+ * @param {string} packageId
+ * @param {typeof fetch} [fetchImpl]
+ * @returns {Promise<string>}
  */
-async function resolveApkeepVariant(packageId, version) {
-  const apiUrl = `https://api.pureapk.com/m/v3/cms/app_version?hl=en-US&package_name=${packageId}`;
+async function fetchApkpureVersionListing(packageId, fetchImpl = fetch, signal) {
+  const apiUrl = `https://api.pureapk.com/m/v3/cms/app_version?hl=en-US&package_name=${encodeURIComponent(packageId)}`;
   // codeql[js/file-access-to-http] reason: apiUrl is the public APKPure
-  // protobuf endpoint; only the JSON-parsed bytes are returned, never
+  // protobuf endpoint; only the response text is returned, never
   // written to disk.
-  const response = await fetch(apiUrl, {
-    signal: AbortSignal.timeout(TIMEOUTS.sourceResolve),
+  const response = await fetchImpl(apiUrl, {
+    signal: signal ? AbortSignal.any([AbortSignal.timeout(TIMEOUTS.sourceResolve), signal]) : AbortSignal.timeout(TIMEOUTS.sourceResolve),
     headers: {
       'User-Agent': 'Mozilla/5.0',
       'x-cv': '3172501',
@@ -379,14 +400,128 @@ async function resolveApkeepVariant(packageId, version) {
     throw new Error(`APKPure API returned ${response.status}`);
   }
 
-  const body = await response.text();
+  return response.text();
+}
+
+function wantedArch() {
+  try { return loadConfig().preferred_arch || 'arm64-v8a'; } catch { return 'arm64-v8a'; }
+}
+
+const ZIP_TAIL_BYTES = 65558; // a zip's end record plus the largest comment
+
+/**
+ * The zip entry names of a remote file, read from a ranged request for its
+ * last bytes. Null (never an error) unless the server answers 206 with that
+ * exact suffix: Content-Range must name the last bytes of the file, and the
+ * body is read up to that length and no further, whatever the headers say.
+ *
+ * @param {string} url
+ * @param {AbortSignal} signal
+ * @param {typeof fetch} [fetchImpl]
+ * @returns {Promise<string[]|null>}
+ */
+async function probeZipTail(url, signal, fetchImpl = fetch) {
+  let res;
+  try {
+    res = await fetchImpl(url, { headers: { Range: `bytes=-${ZIP_TAIL_BYTES}`, 'User-Agent': 'Mozilla/5.0' }, signal });
+    const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec((res.headers.get('content-range') || '').trim());
+    const [start, end, total] = range ? range.slice(1).map(Number) : [];
+    // A huge number in the header becomes Infinity, which would pass the
+    // comparisons below and leave no limit on the read.
+    if (res.status !== 206 || !range || !res.body || ![start, end, total].every(Number.isSafeInteger)
+      || total <= 0 || start < 0 || start > end || end !== total - 1 || start !== Math.max(0, total - ZIP_TAIL_BYTES)) {
+      return null;
+    }
+    const length = end - start + 1;
+    const body = await readAtMost(res.body, length);
+    return body && body.length === length ? zipCentralDirNames(body, total) : null;
+  } catch {
+    return null;
+  } finally {
+    // Whatever was not read is not downloaded.
+    try { await res?.body?.cancel(); } catch { /* already closed */ }
+  }
+}
+
+/**
+ * Up to `limit` bytes (at most ZIP_TAIL_BYTES) of a stream, or null if it
+ * holds more or the limit is not a usable number.
+ *
+ * @param {ReadableStream<Uint8Array>} stream
+ * @param {number} limit
+ * @returns {Promise<Buffer|null>}
+ */
+async function readAtMost(stream, limit) {
+  // Never more than a zip tail, whatever the caller worked out.
+  if (!Number.isSafeInteger(limit) || limit < 0) return null;
+  const cap = Math.min(limit, ZIP_TAIL_BYTES);
+  const reader = stream.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, size);
+      size += value.length;
+      if (size > cap) return null;
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/**
+ * Put the APKPure variants that hold a split for the wanted ABI first.
+ * Size cannot tell the ABI, so each variant's zip entry names are read first
+ * (probes run together; a failed one just leaves that variant in size order).
+ *
+ * @param {string[]} urls Candidates, smallest first.
+ * @param {string} arch
+ * @param {AbortSignal} [deadline] Ends the probes early.
+ * @param {typeof fetch} [fetchImpl]
+ * @returns {Promise<string[]>}
+ */
+async function rankApkpureVariants(urls, arch, deadline, fetchImpl) {
+  if (urls.length < 2) return urls;
+  const probeSignal = () => (deadline ? AbortSignal.any([AbortSignal.timeout(10_000), deadline]) : AbortSignal.timeout(10_000));
+  const names = await Promise.all(urls.map((u) => probeZipTail(u, probeSignal(), fetchImpl)));
+  console.error(`[apkpure-variants] ${names.filter((n) => hasArchSplit(n, arch)).length} of ${urls.length} variants have config.${String(arch).replace(/-/g, '_')}.apk`);
+  return rankVariantsByArch(urls, new Map(urls.map((u, i) => [u, names[i]])), arch);
+}
+
+/**
+ * Query APKPure's backend protobuf for every XAPK variant URL of a
+ * given package, returning the arm64-v8a variant URL specifically.
+ *
+ * Background: apkeep's regex on APKPure's protobuf response captures
+ * the FIRST XAPKJ URL — always the universal variant. For apps that
+ * ship arm64-v8a-only xapks (Sofascore, Reddit, etc.), the universal
+ * bundle's splits may only contain armeabi-v7a libs, leading to
+ * post-merge ABI guardrail failures. APKPure's protobuf contains
+ * several XAPK URLs per version (e.g. universal, arm64-v8a,
+ * armeabi-v7a).
+ *
+ * The download URL itself isn't parsable for arch and size is only a
+ * hint (the arm64 variant is not always the smallest). So the zip
+ * tail of each candidate is range-probed (rankApkpureVariants) and a
+ * variant holding config.<arch>.apk goes first; if no probe works the
+ * smallest is picked. A wrong-arch file still fails the ABI guardrail
+ * rather than silently shipping.
+ *
+ * @param {string} packageId - Package ID (e.g. "com.sofascore.results")
+ * @param {string} version - Version to resolve (e.g. "26.07.27")
+ * @returns {Promise<string>} Direct download URL for the arm64-v8a variant
+ */
+async function resolveApkeepVariant(packageId, version) {
+  const body = await fetchApkpureVersionListing(packageId);
 
   // URL/variant-selection logic (regex match, base64 `c` param
   // decode, version filter, size-based pick) lives in
   // src/download/apkeep-variant.js so it can be unit-tested
   // without standing up the protobuf endpoint. The downloader
   // keeps only the network call and the size logging here.
-  const chosenUrl = pickSmallestMatchingVariant(body, version);
+  const chosenUrl = (await rankApkpureVariants(listMatchingVariants(body, version), wantedArch()))[0];
   if (!chosenUrl) {
     throw new Error(`No APKPure XAPK URLs found for ${packageId}@${version}`);
   }
@@ -402,7 +537,7 @@ async function resolveApkeepVariant(packageId, version) {
         const decoded = Buffer.from(parts[2], 'base64').toString('utf8');
         const inner = new URLSearchParams(decoded);
         const size = inner.get('s') || '0';
-        console.error(`[apkeep-resolve] APKPure arm64-v8a variant for ${packageId}@${version}: ${size} bytes`);
+        console.error(`[apkeep-resolve] APKPure variant for ${packageId}@${version}: ${size} bytes`);
       }
     }
   } catch {
@@ -417,15 +552,16 @@ async function resolveApkeepVariant(packageId, version) {
  *
  * The default path hits APKPure's protobuf endpoint directly to pick
  * the arm64-v8a-only variant (see resolveApkeepVariant). The apkeep
- * binary is kept as a fallback — useful when APKPure's protobuf
- * response shape changes or the API is unavailable.
+ * resolver throws when that endpoint fails or its response shape changes;
+ * the caller then falls through to the other sources and finally to the
+ * download-based apkeep path (downloadWithApkeep).
  *
  * @param {string} packageId - Package ID
  * @param {string} version - Version to resolve
  * @param {object} [opts] - Optional command/source dependency overrides for tests
  * @returns {Promise<object>} { url, source }
  */
-async function resolveApkeep(packageId, version, opts = {}) {
+async function resolveApkeep(packageId, version, _opts = {}) {
   if (!packageId || !packageId.includes('.')) {
     throw new Error('Invalid packageId format');
   }
@@ -443,35 +579,19 @@ async function resolveApkeep(packageId, version, opts = {}) {
     const arm64Url = await resolveApkeepVariant(packageId, version);
     return { url: arm64Url, source: 'apkeep' };
   } catch (variantErr) {
-    console.error(`[apkeep-resolve] Custom resolver failed (${variantErr.message}), falling back to apkeep binary`);
+    // No second resolution path here. The apkeep binary only downloads a
+    // file, it exposes no URL, so running it would discard the download and
+    // return a page URL that downloadWithUrl cannot fetch. Fail instead so
+    // parallelResolveSources moves on to apkmirror-api / apkmirror, and the
+    // sequential tail in download() still runs downloadWithApkeep.
+    console.error(`[apkeep-resolve] Custom resolver failed (${variantErr.message})`);
+    throw new Error(`apkeep resolver failed: ${variantErr.message}`, { cause: variantErr });
   }
+}
 
-  // Fallback: run apkeep with the preferred_arch hinted via the
-  // x-abis header. apkeep 1.0.0 doesn't pick the arm64-v8a variant
-  // from the response (its regex only captures the first URL), but the
-  // future versions may. The sequential downloadWithApkeep will pick
-  // up the actual download when the constructed URL fails.
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apkeep-'));
-  const tempFile = path.join(tempDir, `${packageId}_${version}.apk`);
-
-  return new Promise((resolve, reject) => {
-    const args = ['-a', `${packageId}@${version}`, '-d', 'apk-pure', tempFile];
-
-    const execFileImpl = opts.execFileImpl || execFile;
-    execFileImpl('apkeep', args, { timeout: TIMEOUTS.apkeepResolve }, (error, stdout, stderr) => {
-      try { fs.unlinkSync(tempFile); fs.rmdirSync(tempDir); } catch (_e) { /* ignore */ }
-
-      if (error) {
-        console.error(`[apkeep-resolve] Failed: ${error.message}`);
-        reject(new Error(`apkeep failed: ${error.message}${stderr ? ` - ${stderr}` : ''}`));
-        return;
-      }
-
-      const url = `https://apkpure.com/${packageId.replace(/\./g, '/')}/${version}`;
-      console.error(`[apkeep-resolve] Got APK via apkeep`);
-      resolve({ url, source: 'apkeep' });
-    });
-  });
+/** True when both APKMirror API credentials are set. */
+function hasApkmirrorApiCreds(env = process.env) {
+  return Boolean(env.APKMIRROR_API_USER && env.APKMIRROR_API_PASS);
 }
 
 /**
@@ -580,18 +700,21 @@ async function downloadWithUrl(url, outputDir, packageId, version, opts = {}) {
   const sleep = opts.sleepImpl || ((ms) => new Promise((r) => setTimeout(r, ms)));
 
   const MAX_RETRIES = 3;
+  const limits = { timeoutMs: opts.timeoutMs, expired: opts.expired };
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     if (attempt > 1) {
       console.error(`[download-url] Retry attempt ${attempt}/${MAX_RETRIES}...`);
       await sleep((attempt - 1) * 2000);
     }
+    opts.signal?.throwIfAborted();
 
     // Restrict initial requests and redirects to HTTPS; terminate options
     // explicitly so no cached value can become a curl upload/config flag.
     try {
       const result = await new Promise((resolve, reject) => {
-        const curl = spawnImpl('curl', ['-L', '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '20', '--max-time', '180', '-o', outputPath, '-w', '%{http_code}', '--fail', '--', safeUrl]);
+        const userAgentArgs = opts.userAgent ? ['-A', opts.userAgent] : [];
+        const curl = spawnImpl('curl', ['-sS', ...userAgentArgs, '-L', '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '20', '--max-time', '180', '-o', outputPath, '-w', '%{http_code}', '--fail', '--', safeUrl], ...(opts.signal ? [{ signal: opts.signal }] : []));
 
         curl.on('error', reject);
         let stderr = '';
@@ -602,7 +725,7 @@ async function downloadWithUrl(url, outputDir, packageId, version, opts = {}) {
 
         curl.on('close', (code) => {
           if (code !== 0) {
-            reject(new Error(`curl failed: ${stderr}`));
+            reject(new Error(`curl failed: ${stderr.trim()}`));
             return;
           }
 
@@ -624,15 +747,15 @@ async function downloadWithUrl(url, outputDir, packageId, version, opts = {}) {
           // Content-based detection is required: the downloader hardcodes
           // the saved filename to `${packageId}_${version}.apk`,
           // extension-based detection would miss every split-package URL.
-          const isSplitPackage = detectApkShape(outputPath) === 'bundle';
+          const isSplitPackage = detectApkShape(outputPath, limits) === 'bundle';
           let validation = { valid: true, actualVersion: version };
           if (!isSplitPackage) {
-            validation = validateApkVersion(outputPath, version, { execFileSyncImpl: opts.execFileSyncImpl });
+            validation = validateApkVersion(outputPath, version, { execFileSyncImpl: opts.execFileSyncImpl, timeoutMs: opts.timeoutMs });
             if (!validation.valid) {
               // Cleanup-on-failure: same TOCTOU rationale as the
               // unlinkSync below.
               try { fs.unlinkSync(outputPath); } catch { /* best-effort */ }
-              reject(new Error(`VERSION MISMATCH: expected ${version}, got ${validation.version}`));
+              reject(new Error(`VERSION MISMATCH: expected ${version}, got ${validation.actualVersion}${validation.error ? ` (${validation.error})` : ''}`));
               return;
             }
           } else {
@@ -643,7 +766,7 @@ async function downloadWithUrl(url, outputDir, packageId, version, opts = {}) {
           // (apk-abi-validator.js): it extracts inner .apk files for
           // XAPK/APKM/APKS and checks each one for lib/<arch>/*.so.
           try {
-            validateDownloadedApkAbi(outputPath, preferredArchForUrl);
+            validateDownloadedApkAbi(outputPath, preferredArchForUrl, limits);
           } catch (e) {
             // Cleanup-on-failure: same rationale as VERSION MISMATCH.
             try { fs.unlinkSync(outputPath); } catch { /* best-effort */ }
@@ -665,11 +788,11 @@ async function downloadWithUrl(url, outputDir, packageId, version, opts = {}) {
 
       return result;
     } catch (err) {
-      if (err.message && err.message.includes('VERSION MISMATCH')) {
-        // Version mismatch won't fix itself — break early
+      if ((err.message && err.message.includes('VERSION MISMATCH')) || err.code === ABI_MISMATCH) {
+        // A wrong version or architecture won't fix itself — break early
         throw err;
       }
-      if (attempt === MAX_RETRIES) {
+      if (attempt === MAX_RETRIES || opts.signal?.aborted || opts.expired?.()) {
         throw err;
       }
       console.error(`[download-url] Attempt ${attempt} failed: ${err.message}`);
@@ -690,6 +813,17 @@ async function parallelResolveSources(packageId, version, opts = {}) {
   // apkmirror). This order is the single source of truth for which
   // resolver wins when several succeed — see the "Fixed priority
   // order" comment below.
+  // APKMirror sources need an apkmirror_path; the API also needs creds.
+  // Injected test resolvers always run.
+  const hasPath = Boolean(getApkmirrorPath(packageId));
+  if (!hasPath) {
+    console.error(`[parallel-resolve] Skipped APKMirror: no apkmirror_path for ${packageId}`);
+  }
+  const apiConfigured = Boolean(sourceResolvers.apkmirrorApi) || (hasPath && hasApkmirrorApiCreds());
+  if (hasPath && !apiConfigured) {
+    console.error('[apkmirror-api-resolve] Skipped: APKMIRROR_API_USER/PASS not set');
+  }
+  const scraperConfigured = Boolean(sourceResolvers.apkmirror) || hasPath;
   const sources = [
     {
       name: 'apkeep',
@@ -697,18 +831,18 @@ async function parallelResolveSources(packageId, version, opts = {}) {
         ? sourceResolvers.apkeep(packageId, version)
         : resolveApkeep(packageId, version, opts),
     },
-    {
+    ...(apiConfigured ? [{
       name: 'apkmirror-api',
       fn: () => sourceResolvers.apkmirrorApi
         ? sourceResolvers.apkmirrorApi(packageId, version)
         : resolveApkmirrorApi(packageId, version),
-    },
-    {
+    }] : []),
+    ...(scraperConfigured ? [{
       name: 'apkmirror',
       fn: () => sourceResolvers.apkmirror
         ? sourceResolvers.apkmirror(packageId, version)
         : resolveApkmirror(packageId, version),
-    },
+    }] : []),
   ];
 
   const SOURCE_TIMEOUT = TIMEOUTS.sourceResolve;
@@ -722,7 +856,7 @@ async function parallelResolveSources(packageId, version, opts = {}) {
   // actual contract is "the highest-priority source whose promise
   // resolved with a valid URL wins, with fall-through to the next
   // source on failure." apkeep at index 0 is always preferred over
-  // apkmirror-api at index 1 even when apkmirror-api returns faster,
+  // apkmirror-api (when configured) even when apkmirror-api returns faster,
   // because the apkeep URL is trusted to match the package/version
   // semantically (apkeep is the canonical APKPure resolver; the
   // apkmirror path is a Cloudflare-bypass fallback).
@@ -1072,35 +1206,6 @@ async function downloadWithApkmirrorApi(packageId, version, outputDir) {
  * Download APK via Playwright by navigating the full 3-page APKMirror flow
  * within one browser session — avoids session-cookie dependency for download.php.
  */
-/**
- * Wait until an element the scraper depends on is present on the page.
- *
- * APKMirror answers a headless Chromium navigation with an anti-bot
- * challenge ("Performing security verification") that solves itself in
- * the browser and then swaps the DOM for the real page.
- * `page.goto(..., {waitUntil: 'domcontentloaded'})` resolves on the
- * *challenge* document, so scraping right after it yields a DOM with
- * zero `.table-row` elements and `selectVariant` then reports "No
- * matching variant found on APKMirror. Available: none" — which reads
- * like "this app has no arm64 build" and sent the build pipeline
- * hunting for the wrong cause. Waiting for the selector we actually
- * need survives the challenge: the challenge's own reload swaps in the
- * real DOM and the selector appears a few seconds later.
- *
- * @param {import('playwright').Page} page
- * @param {string} selector
- * @param {number} timeoutMs
- * @returns {Promise<boolean>} true if the selector appeared in time
- */
-async function waitForPageContent(page, selector, timeoutMs = 60000) {
-  try {
-    await page.waitForSelector(selector, { timeout: timeoutMs, state: 'attached' });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function downloadViaPlaywright(apkmirrorPath, version, outputDir) {
   const config = loadConfig();
   const preferredArch = config.preferred_arch || 'arm64-v8a';
@@ -1108,33 +1213,21 @@ async function downloadViaPlaywright(apkmirrorPath, version, outputDir) {
 
   console.error(`[apkmirror-pw] Starting browser download for ${apkmirrorPath} v${version}`);
 
-  const browser = await chromium.launch({
-    headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
-  });
+  const { browser, page } = await openApkmirror(chromium);
 
   try {
-    const context = await browser.newContext({
-      userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/124.0',
-      locale: 'en-US',
-      acceptDownloads: true,
-      extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9', 'DNT': '1' },
-    });
-    const page = await context.newPage();
 
     // Page 1: Release page (slug resolved via /all-versions/, not path last component).
     const page1Url = await resolveApkmirrorReleaseSlug(apkmirrorPath, version, { page });
     console.error(`[apkmirror-pw] Page 1: ${page1Url}`);
-    await page.goto(page1Url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await waitForPageContent(page, '.table-row');
+    await navigateApkmirror(page, page1Url);
     const $1 = cheerio.load(await page.content());
     const variantHref = selectVariant($1, priorities);
 
     // Page 2: Variant page → find download button
     const page2Url = `https://www.apkmirror.com${variantHref}`;
     console.error(`[apkmirror-pw] Page 2: ${page2Url}`);
-    await page.goto(page2Url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await waitForPageContent(page, 'a.downloadButton[href]');
+    await navigateApkmirror(page, page2Url);
     const $2 = cheerio.load(await page.content());
     const dlButtonHref = $2('a.downloadButton[href]').attr('href');
     if (!dlButtonHref) throw new Error('Download button not found on APKMirror variant page');
@@ -1142,8 +1235,7 @@ async function downloadViaPlaywright(apkmirrorPath, version, outputDir) {
     // Page 3: Download confirmation page → click final link within browser session
     const page3Url = `https://www.apkmirror.com${dlButtonHref}`;
     console.error(`[apkmirror-pw] Page 3: ${page3Url}`);
-    await page.goto(page3Url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await waitForPageContent(page, '#download-link[href]');
+    await navigateApkmirror(page, page3Url);
     // APKMirror shows a cookie/consent popup on this page that blocks clicks.
     // The button text is exactly "AGREE" (InMobi CMP). Dismiss it before
     // trying to click the download link, otherwise the click is intercepted.
@@ -1256,34 +1348,66 @@ async function downloadWithApkmirror(packageId, version, outputDir) {
 }
 
 /**
- * Resolve APKMirror's release-page slug via Chromium when curl gets
- * blocked by Cloudflare. The /all-versions/ page is the only one whose
- * bot detection bites the GitHub Actions runner; the release/variant/
- * download pages are usually fine with curl once the slug is known.
- * Spinning up a fresh browser just for the slug scrape saves the ~10s
- * of full-Playwright navigation on each call.
+ * Find the Google Play build number (versionCode) for an exact version.
  *
- * On Cloudflare 403 from the curl path, this is the fallback. On
- * network/parse errors (e.g. no release link found) it falls back to
- * the path-derived URL.
+ * APKMirror's listing is tried first: it names the build per CPU type. It
+ * often blocks GitHub's runners, and then Google Play was only asked by
+ * version name, which doesn't find older builds. So APKPure's listing is
+ * the second choice: the build number of the variant APKPure's own step
+ * picks (the arm64-v8a one, see resolveApkeepVariant). A wrong number
+ * can't slip through: downloadWithGoopdl still checks the package, version
+ * name, build number and the arm64-v8a split of what Play delivers.
  */
-async function resolveApkmirrorReleaseSlugViaChromium(apkmirrorPath, version) {
-  const browser = await chromium.launch({
-    headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
-  });
+async function resolveGooglePlayVersionCode(packageId, version, arch, opts = {}) {
+  let apkmirrorError;
   try {
-    const context = await browser.newContext({
-      userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/124.0',
-      locale: 'en-US',
-      extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9', 'DNT': '1' },
-    });
-    const page = await context.newPage();
-    // Reuse the existing helper — it accepts a `page` option and falls
-    // back to fetch when no page is passed. With the page it goes
-    // through Chromium; on Cloudflare 403 it falls back to the
-    // path-derived URL (which is what we want for the curl path to
-    // bail out).
+    return await resolveGooglePlayVersionCodeViaApkmirror(packageId, version, arch);
+  } catch (error) {
+    apkmirrorError = error;
+  }
+  try {
+    const code = await resolveGooglePlayVersionCodeViaApkpure(packageId, version, arch, opts);
+    console.error(`[goopdl] APKMirror couldn't give the build number (${apkmirrorError.message}); using APKPure's: ${code}`);
+    return code;
+  } catch (error) {
+    throw new Error(`${apkmirrorError.message}; APKPure: ${error.message}`, { cause: error });
+  }
+}
+
+/** The arm64-v8a build number APKPure lists for an exact version. */
+async function resolveGooglePlayVersionCodeViaApkpure(packageId, version, arch, { fetchImpl = fetch } = {}) {
+  // APKPure's URLs don't say which CPU they're for, and this is only a hint,
+  // so it takes the smallest variant's number without probing the files;
+  // if Play can't deliver it, goopdl retries by version name.
+  if (arch !== 'arm64-v8a') throw new Error(`no ${arch} build numbers`);
+  const code = versionCodeOf(pickSmallestMatchingVariant(await fetchApkpureVersionListing(packageId, fetchImpl), version));
+  if (!code) throw new Error(`no build number listed for ${packageId}@${version}`);
+  return code;
+}
+
+/** Discover a stock Play code from an exact-version, architecture-specific listing. */
+async function resolveGooglePlayVersionCodeViaApkmirror(packageId, version, arch) {
+  const apkmirrorPath = getApkmirrorPath(packageId);
+  if (!apkmirrorPath) throw new Error('No APKMirror mapping for version discovery');
+  const { browser, page } = await openApkmirror(chromium);
+  try {
+    const releaseUrl = await resolveApkmirrorReleaseSlug(apkmirrorPath, version, { page });
+    await navigateApkmirror(page, releaseUrl);
+    // Only explicit architecture matches provide Play codes, not universal fallbacks.
+    const priorities = buildVariantPriorities(arch).filter(p => p.arch === arch);
+    const variant = selectVariant(cheerio.load(await page.content()), priorities);
+    await navigateApkmirror(page, new URL(variant, 'https://www.apkmirror.com').href);
+    return extractVersionCode(cheerio.load(await page.content()), packageId, version);
+  } finally {
+    await browser.close();
+  }
+}
+
+/** Resolve the current release slug when the curl listing is blocked. */
+async function resolveApkmirrorReleaseSlugViaChromium(apkmirrorPath, version) {
+  const { browser, page } = await openApkmirror(chromium);
+  try {
+    // Reuse the warmed context; the helper retains its path-slug fallback.
     const url = await resolveApkmirrorReleaseSlug(apkmirrorPath, version, { page });
     return url;
   } finally {
@@ -1366,27 +1490,14 @@ async function resolveApkmirrorUrlViaCurl(apkmirrorPath, version, priorities) {
 async function resolveApkmirrorUrlViaPlaywright(apkmirrorPath, version, priorities) {
   console.error(`[apkmirror-scraper] Using Playwright fallback for ${apkmirrorPath} v${version}`);
 
-  const browser = await chromium.launch({
-    headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
-  });
+  const { browser, page } = await openApkmirror(chromium);
 
   try {
-    const context = await browser.newContext({
-      userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/124.0',
-      locale: 'en-US',
-      extraHTTPHeaders: {
-        'Accept-Language': 'en-US,en;q=0.9',
-        'DNT': '1',
-      },
-    });
-    const page = await context.newPage();
 
     // Page 1: Release page (slug resolved via /all-versions/, not path last component).
     const page1Url = await resolveApkmirrorReleaseSlug(apkmirrorPath, version, { page });
     console.error(`[apkmirror-scraper] Page 1 (PW): ${page1Url}`);
-    await page.goto(page1Url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await waitForPageContent(page, '.table-row');
+    await navigateApkmirror(page, page1Url);
     const html1 = await page.content();
     const $1 = cheerio.load(html1);
     const variantHref = selectVariant($1, priorities);
@@ -1394,8 +1505,7 @@ async function resolveApkmirrorUrlViaPlaywright(apkmirrorPath, version, prioriti
     // Page 2: Variant page
     const page2Url = `https://www.apkmirror.com${variantHref}`;
     console.error(`[apkmirror-scraper] Page 2 (PW): ${page2Url}`);
-    await page.goto(page2Url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await waitForPageContent(page, 'a.downloadButton[href]');
+    await navigateApkmirror(page, page2Url);
     const html2 = await page.content();
     const $2 = cheerio.load(html2);
     const downloadButtonHref = $2('a.downloadButton[href]').attr('href');
@@ -1406,8 +1516,7 @@ async function resolveApkmirrorUrlViaPlaywright(apkmirrorPath, version, prioriti
     // which matches ~96 unrelated sidebar nav links on the same page).
     const page3Url = `https://www.apkmirror.com${downloadButtonHref}`;
     console.error(`[apkmirror-scraper] Page 3 (PW): ${page3Url}`);
-    await page.goto(page3Url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await waitForPageContent(page, '#download-link[href]');
+    await navigateApkmirror(page, page3Url);
     const html3 = await page.content();
     const $3 = cheerio.load(html3);
     const finalHref =
@@ -1446,10 +1555,57 @@ async function resolveApkmirrorUrl(apkmirrorPath, version) {
 
 
 /**
+ * After APKPure's smallest-first variant was turned away, try the other
+ * XAPK variants it lists for the exact version, smallest first, each with
+ * the usual download checks plus the caller's accept check (minimum Android).
+ * All of them share one time limit.
+ *
+ * @returns {Promise<{ url: string, result: object }|null>} The first variant
+ *   that passes, or null.
+ */
+async function tryOtherApkpureVariants(packageId, version, outputDir, tried, opts, accept, remainingMs = Infinity) {
+  // One limit for the listing fetch and every download and check after it.
+  const deadline = apkpureExact.createDeadline(Math.max(1, Math.min(opts.apkpureVariantsBudgetMs || TIMEOUTS.apkpureVariants, remainingMs)));
+  let urls;
+  try {
+    urls = remainingMatchingVariants(await fetchApkpureVersionListing(packageId, opts.fetchImpl, deadline.signal), version, tried);
+    urls = await rankApkpureVariants(urls, wantedArch(), deadline.signal, opts.fetchImpl);
+  } catch (e) {
+    console.error(`[apkpure-variants] Could not list other variants: ${e.message}`);
+    return null;
+  }
+  console.error(`[apkpure-variants] ${urls.length} other variant(s) of ${packageId}@${version} to try`);
+  for (const url of urls) {
+    if (deadline.expired()) break;
+    try {
+      const result = await downloadWithUrl(url, outputDir, packageId, version, {
+        ...opts, signal: deadline.signal, timeoutMs: deadline.timeoutMs, expired: deadline.expired,
+      });
+      if (accept(result, 'apkeep', { url, deadline })) {
+        // A file accepted after the time ran out may have been kept only
+        // because its checks were cut short; don't trust it.
+        if (deadline.expired()) {
+          console.error('[apkpure-variants] Time limit reached while checking the file; discarding it');
+          try { fs.rmSync(path.join(outputDir, `${packageId}_${version}.apk`), { force: true }); } catch { /* best-effort */ }
+          return null;
+        }
+        return { url, result };
+      }
+    } catch (e) {
+      console.error(`[apkpure-variants] ${e.message}`);
+      // An aborted or failed transfer can leave a partial file behind.
+      try { fs.rmSync(path.join(outputDir, `${packageId}_${version}.apk`), { force: true }); } catch { /* best-effort */ }
+    }
+  }
+  return null;
+}
+
+/**
  * Main download function with fallback chain
  */
 /**
  * Main download function with improved reliability:
+ * 0. Try exact Google Play build via goopdl; any failure uses the chain below
  * 1. Check URL cache -> if valid, use directly
  * 2. Check patches.json -> if has URL, verify and use
  * 3. Parallel resolution (priority-ordered: apkeep → apkmirror-api →
@@ -1463,6 +1619,8 @@ async function resolveApkmirrorUrl(apkmirrorPath, version) {
 async function download(packageId, version, outputDir, opts = {}) {
   const cacheDir = opts.cacheDir || process.env.URL_CACHE_DIR
     || path.join(require('node:os').homedir(), '.cache', 'auto-morphe-builder', 'urls');
+  // FRESH_DOWNLOAD: the remembered URLs may lead back to the file that just failed to patch.
+  const fresh = opts.fresh !== undefined ? opts.fresh : /^(1|true)$/i.test(process.env.FRESH_DOWNLOAD || '');
   function remember(url, source) {
     try { saveCachedUrl(packageId, version, url, source, cacheDir); }
     catch (error) { console.error(`[url-cache] Could not persist URL: ${error.message}`); }
@@ -1472,48 +1630,197 @@ async function download(packageId, version, outputDir, opts = {}) {
     fs.mkdirSync(outputDir, { recursive: true });
   }
 
+  // Minimum Android the patches support (0 = no check). A file built for an
+  // older Android is dropped here, minutes before the patcher would fail on it.
+  let config = {};
+  try { config = loadConfig() || {}; } catch { /* default */ }
+  const minSdk = opts.minSdk !== undefined ? opts.minSdk : minSdkLib.minSdkFromConfig(config, packageId);
+  const rejectedSdks = [];
+  // URLs already turned away, so no later path downloads the same build again.
+  const rejectedUrls = new Set();
+  const wasRejected = (url) => rejectedUrls.has(variantKey(url)) || rejectedUrls.has(`build:${buildCodeOf(url)}`);
+  // The caller kills this process at 600 s; stop starting new steps well
+  // before that so a "Wrong build" message can still be reported.
+  const startedAt = Date.now();
+  const totalBudgetMs = opts.totalBudgetMs !== undefined ? opts.totalBudgetMs : TIMEOUTS.totalDownload;
+  const remainingMs = () => Math.max(0, totalBudgetMs - (Date.now() - startedAt));
+  /**
+   * True if the file the source produced may be used. A file below the
+   * floor is deleted and, if its URL came from the URL cache, uncached;
+   * a minSdk that can't be read is not a reason to reject.
+   */
+  function acceptMinSdk(result, source, { url, fromCache = false, deadline } = {}) {
+    if (!minSdk) return true;
+    const file = result && (result.path || result.filepath || result.file);
+    if (!file) return true;
+    let sdk = null;
+    try {
+      sdk = opts.readMinSdkImpl
+        ? opts.readMinSdkImpl(file)
+        : minSdkLib.readMinSdk(file, {
+          isBundle: detectApkShape(file) === 'bundle',
+          execFileSyncImpl: opts.execFileSyncImpl,
+          deadline,
+        });
+    } catch (e) {
+      console.error(`[min-sdk] ${source}: could not read the minimum Android (${e.message})`);
+    }
+    if (sdk == null) {
+      console.error(`[min-sdk] ${source}: minimum Android unknown; keeping the file (the patcher will judge it)`);
+      return true;
+    }
+    if (minSdkLib.checkMinSdk(sdk, minSdk).ok) return true;
+    console.error(`[min-sdk] ${source}: build is for Android API ${sdk}+, the patches need API ${minSdk}+`);
+    rejectedSdks.push(sdk);
+    const rejectedUrl = url || result.url;
+    if (rejectedUrl) {
+      rejectedUrls.add(variantKey(rejectedUrl));
+      // An exact-build URL names one build for certain: remember it by build number alone,
+      // since the same build comes back under other URLs.
+      const code = exactBuildOf(rejectedUrl);
+      if (code) rejectedUrls.add(`build:${code}`);
+    }
+    try { fs.rmSync(file, { force: true }); } catch { /* best-effort: the next source overwrites it */ }
+    if (fromCache && url) removeCachedUrl(packageId, version, url, cacheDir);
+    return false;
+  }
+  // The error to end with: a clear "wrong build" when files were turned away
+  // for their Android version, else the last source's own error.
+  function finalError(lastError) {
+    if (!rejectedSdks.length) return lastError;
+    // Nothing was accepted, so nothing may stay behind in the output folder.
+    try { fs.rmSync(path.join(outputDir, `${packageId}_${version}.apk`), { force: true }); } catch { /* best-effort */ }
+    return new Error(minSdkLib.wrongBuildMessage({
+      appId: packageId,
+      version,
+      rejectedSdks,
+      floor: minSdk,
+      arch: config.preferred_arch || 'arm64-v8a',
+    }));
+  }
+
+  // Once files have been turned away and the time is up, end with the clear
+  // error (called before each step, outside any try, so it propagates).
+  function checkBudget(needMs = TIMEOUTS.minStepRemaining) {
+    if (rejectedSdks.length && remainingMs() <= needMs) {
+      console.error('[min-sdk] Time limit reached after rejecting older builds; stopping');
+      throw finalError();
+    }
+  }
+
+  // Google Play first; preserve the existing URL/resolver chain on any failure.
+  try {
+    const played = await downloadWithGoopdl(packageId, version, outputDir, { resolveVersionCode: resolveGooglePlayVersionCode, ...opts });
+    if (acceptMinSdk(played, 'goopdl')) return played;
+  } catch (error) {
+    console.error(`[goopdl] ${error.message}; trying existing sources`);
+  }
+
+  // The exact build the patch list names, before any cached or listed URL.
+  const exactArch = config.preferred_arch || 'arm64-v8a';
+  const exactCodes = apkpureExact.patchListCodes(packageId, version, exactArch);
+  checkBudget();
+  if (exactCodes.length) {
+    const exact = await apkpureExact.downloadExactBuild({
+      appId: packageId,
+      version,
+      codes: exactCodes,
+      partialPath: path.join(outputDir, `${packageId}_${version}.apk`),
+      budgetMs: opts.apkpureExactBudgetMs,
+      execFileSyncImpl: opts.execFileSyncImpl,
+      isBundle: (file, timeoutMs) => detectApkShape(file, { timeoutMs }) === 'bundle',
+      download: (url, extra) => downloadWithUrl(url, outputDir, packageId, version, { ...opts, ...extra }),
+      // Throwing sends the exact-build loop on to its next candidate.
+      verify: (result, deadline) => {
+        if (!acceptMinSdk(result, 'apkpure-exact', { deadline })) throw new Error('built for an older Android than the patches support');
+      },
+    });
+    if (exact) {
+      remember(exact.url, 'apkpure-exact');
+      return { ...exact.result, source: 'apkpure-exact' };
+    }
+  }
+
   // Step 1: Check URL cache
-  const cachedUrl = getCachedUrl(packageId, version, cacheDir);
-  if (cachedUrl) {
+  checkBudget();
+  const cachedUrl = fresh ? null : getCachedUrl(packageId, version, cacheDir);
+  if (cachedUrl && !wasRejected(cachedUrl.url)) {
     console.error(`[download] Trying cache for ${packageId} v${version}`);
     try {
       const isValid = await verifyUrl(cachedUrl.url);
       if (isValid) {
         const result = await downloadWithUrl(cachedUrl.url, outputDir, packageId, version, opts);
-        // Update cache with incremented download count
-        remember(cachedUrl.url, cachedUrl.source);
-        return result;
+        if (acceptMinSdk(result, 'url-cache', { url: cachedUrl.url, fromCache: true })) {
+          // Update cache with incremented download count
+          remember(cachedUrl.url, cachedUrl.source);
+          return result;
+        }
       }
     } catch (e) {
       console.error(`[download] Cache URL invalid: ${e.message}`);
+      if (e.code === ABI_MISMATCH) {
+        rejectedUrls.add(variantKey(cachedUrl.url));
+        removeCachedUrl(packageId, version, cachedUrl.url, cacheDir);
+      }
     }
   }
 
   // Step 2: Check patches.json for existing URL
-  const existingUrl = loadExistingUrl(packageId, version);
-  if (existingUrl) {
+  checkBudget();
+  const existingUrl = fresh ? null : loadExistingUrl(packageId, version);
+  if (existingUrl && !wasRejected(existingUrl)) {
     console.error(`[download] Trying patches.json URL for ${packageId} v${version}`);
     try {
       const isValid = await verifyUrl(existingUrl);
       if (isValid) {
         const result = await downloadWithUrl(existingUrl, outputDir, packageId, version, opts);
-        // Save to our URL cache
-        remember(existingUrl, 'patches.json');
-        return result;
+        if (acceptMinSdk(result, 'patches.json', { url: existingUrl })) {
+          // Save to our URL cache
+          remember(existingUrl, 'patches.json');
+          return result;
+        }
       }
     } catch (e) {
       console.error(`[download] patches.json URL invalid: ${e.message}`);
+      if (e.code === ABI_MISMATCH) rejectedUrls.add(variantKey(existingUrl));
     }
   }
 
   // Step 3: Try parallel resolution
+  checkBudget();
   console.error(`[download] Starting parallel resolution for ${packageId} v${version}`);
+  let triedApkpureVariants = false;
   try {
     const resolved = await parallelResolveSources(packageId, version, opts);
-    const result = await downloadWithUrl(resolved.url, outputDir, packageId, version, opts);
-    // Save to URL cache
-    remember(resolved.url, resolved.source);
-    return result;
+    if (!wasRejected(resolved.url)) {
+      let result = null;
+      try {
+        result = await downloadWithUrl(resolved.url, outputDir, packageId, version, opts);
+      } catch (e) {
+        // APKPure's pick was for another architecture: another of its
+        // variants may be the right one, so try those below.
+        if (e.code !== ABI_MISMATCH || resolved.source !== 'apkeep') throw e;
+        console.error(`[download] ${e.message}`);
+        rejectedUrls.add(variantKey(resolved.url));
+      }
+      if (result && acceptMinSdk(result, resolved.source, { url: resolved.url })) {
+        // Save to URL cache
+        remember(resolved.url, resolved.source);
+        return result;
+      }
+    } else {
+      console.error(`[download] ${resolved.source} gave a URL that was already rejected; not downloading it again`);
+    }
+    // APKPure lists several variants of one version; the smallest-first
+    // pick was rejected, so try the others before moving on.
+    if (resolved.source === 'apkeep') {
+      triedApkpureVariants = true;
+      const other = await tryOtherApkpureVariants(packageId, version, outputDir, [...rejectedUrls], opts, acceptMinSdk, remainingMs());
+      if (other) {
+        remember(other.url, 'apkeep');
+        return other.result;
+      }
+    }
   } catch (e) {
     console.error(`[download] Parallel resolution failed: ${e.message}`);
   }
@@ -1528,37 +1835,66 @@ async function download(packageId, version, outputDir, opts = {}) {
   // SOURCE_PRIORITY, update this block to match — there's no shared
   // driver loop yet (the parallel pass already finished, so this is a
   // pure tail of the pipeline).
-  // Try apkeep
-  console.error(`[apkeep] Attempting download for ${packageId} v${version}`);
-  try {
-    const result = await downloadWithApkeep(packageId, version, outputDir);
-    const url = result.url || `apkeep:${packageId}@${version}`;
-    remember(url, 'apkeep');
-    return result;
-  } catch (e) {
-    console.error(`[apkeep] Failed: ${e.message}`);
+  // Try apkeep (skipped once APKPure's variants were tried: it would fetch
+  // APKPure's own pick again)
+  checkBudget();
+  if (triedApkpureVariants) {
+    console.error('[apkeep] Skipped: APKPure\'s variants were already tried');
+  } else {
+    console.error(`[apkeep] Attempting download for ${packageId} v${version}`);
+    try {
+      const result = await downloadWithApkeep(packageId, version, outputDir);
+      const url = result.url || `apkeep:${packageId}@${version}`;
+      if (acceptMinSdk(result, 'apkeep')) {
+        remember(url, 'apkeep');
+        return result;
+      }
+    } catch (e) {
+      console.error(`[apkeep] Failed: ${e.message}`);
+    }
   }
 
-  // Try APKMirror API
-  console.error(`[apkmirror-api] Attempting download for ${packageId} v${version} via API`);
-  try {
-    const result = await downloadWithApkmirrorApi(packageId, version, outputDir);
-    remember(result.url, 'apkmirror-api');
-    return result;
-  } catch (e) {
-    console.error(`[apkmirror-api] Failed: ${e.message}`);
+  // APKMirror needs an apkmirror_path; without one, skip both steps.
+  const hasPath = Boolean(getApkmirrorPath(packageId));
+  if (!hasPath) {
+    console.error(`[apkmirror] Skipped: no apkmirror_path for ${packageId}`);
+  }
+
+  // Try APKMirror API (only when credentials are configured)
+  checkBudget();
+  if (!hasPath) {
+    // already logged above
+  } else if (!hasApkmirrorApiCreds()) {
+    console.error('[apkmirror-api] Skipped: APKMIRROR_API_USER/PASS not set');
+  } else {
+    try {
+      const result = await downloadWithApkmirrorApi(packageId, version, outputDir);
+      if (acceptMinSdk(result, 'apkmirror-api')) {
+        remember(result.url, 'apkmirror-api');
+        return result;
+      }
+    } catch (e) {
+      console.error(`[apkmirror-api] Failed: ${e.message}`);
+    }
   }
 
   // Try APKMirror Playwright - last resort
-  console.error(`[apkmirror] Starting APKMirror Playwright fallback...`);
-  try {
-    const result = await downloadWithApkmirror(packageId, version, outputDir);
-    remember(result.url, 'apkmirror');
-    return result;
-  } catch (e) {
-    console.error(`[apkmirror] Failed: ${e.message}`);
-    throw e;
+  checkBudget();
+  let lastError;
+  if (hasPath) {
+    console.error(`[apkmirror] Starting APKMirror Playwright fallback...`);
+    try {
+      const result = await downloadWithApkmirror(packageId, version, outputDir);
+      if (acceptMinSdk(result, 'apkmirror')) {
+        remember(result.url, 'apkmirror');
+        return result;
+      }
+    } catch (e) {
+      console.error(`[apkmirror] Failed: ${e.message}`);
+      lastError = e;
+    }
   }
+  throw finalError(lastError || new Error(`No source produced a usable ${packageId} ${version}${hasPath ? '' : ' (APKMirror skipped: no apkmirror_path)'}`));
 }
 
 /**
@@ -1614,9 +1950,13 @@ module.exports = {
   collectCookies,
   resolveApkmirrorReleaseSlug,
   resolveApkmirrorReleaseSlugViaChromium,
+  resolveGooglePlayVersionCode,
+  resolveGooglePlayVersionCodeViaApkpure,
+  fetchApkpureVersionListing,
   resolveApkmirrorUrl,
   resolveApkeep,
   resolveApkeepVariant,
+  tryOtherApkpureVariants,
   cleanupOldUrls,
   parallelResolveSources,
   download,
@@ -1638,6 +1978,7 @@ module.exports = {
   // them through the full download() fallback chain.
   downloadWithUrl,
   downloadWithApkeep,
+  downloadViaPlaywright,
   // Source priority table for the resolver fallback chain (see top of
   // file). Exported so test code and external tooling can introspect
   // the order without re-reading the inline sources[] array.

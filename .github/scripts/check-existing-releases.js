@@ -37,8 +37,8 @@
  *   CONFIG_FILE    optional  default ./config.json
  *   FORCE_BUILD    optional  truthy bypasses the release-existence
  *                            comparison. The workflow sets this when
- *                            triggered via workflow_dispatch so a
- *                            manual run always patches + releases,
+ *                            a manual run has the `force` box ticked,
+ *                            so the run patches + releases
  *                            regardless of whether a release for the
  *                            current APK version + patches tag already
  *                            exists. Default behaviour (cron / push)
@@ -51,7 +51,10 @@
  */
 
 const { appFingerprint, pipelineDigest, releaseIsCurrent } = require('./build-fingerprint');
-const { buildMatrix } = require('./build-plan');
+const { generatedVersions } = require('./patch-metadata');
+const { readGenerated, readSelections } = require('./patch-metadata-runtime');
+const { buildMatrix, supportedVersions } = require('./build-plan');
+const { resolveExtraTags } = require('./extra-patches');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -92,6 +95,11 @@ function decide(matrix, apkVersions, releaseExists) {
   return { matrix: filtered, skipList, shouldBuild: filtered.length > 0 };
 }
 
+/** Pure: the matrix without the apps the compat probe dropped. */
+function withoutCompatFailures(matrix, failed) {
+  return matrix.filter((entry) => !failed.includes(entry.appId));
+}
+
 function setOutput(key, value) {
   const v = value === undefined || value === null ? '' : value;
   const line = `${key}=${v}`;
@@ -99,8 +107,10 @@ function setOutput(key, value) {
   fs.appendFileSync(GITHUB_OUTPUT, line + '\n');
 }
 
-function resolveApkVersion(appId, jarPath, mppPath, config) {
+function resolveApkVersion(appId, jarPath, mppPath, config, selections = readSelections()) {
   const pin = config.patch_repos?.[appId]?.pin_version;
+  const generated = readGenerated(path.dirname(mppPath), path.basename(mppPath, '.mpp'));
+  if (generated) return generatedVersions(generated, appId, selections[config.patch_repos[appId].repo]?.[appId] || {}, pin || '')[0] || '';
   if (pin) {
     console.log(`  [${appId}] using pinned version ${pin}`);
     return pin;
@@ -119,12 +129,12 @@ function resolveApkVersion(appId, jarPath, mppPath, config) {
       ['-jar', jarPath, 'list-versions', '-f', appId, `--patches=${mppPath}`],
       { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] },
     );
-    const m = out.match(/\d+(?:\.\d+)+/g);
-    if (!m) return '';
-    // Sort descending (numeric-aware) so the head picks the recommended
-    // version, not whatever order the CLI happens to print — e.g. Twitch's
-    // RookieEnough/De-Vanced mpp prints 16.9.1 before 25.3.0.
-    return m.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0];
+    const m = supportedVersions(out);
+    if (!m.length) return '';
+    // supportedVersions() already sorts newest first (prereleases after their
+    // release), so the head is the recommended version whatever order the CLI
+    // prints — e.g. Twitch's RookieEnough/De-Vanced mpp prints 16.9.1 first.
+    return m[0];
   } catch (e) {
     console.log(`  ::warning::[${appId}] morphe-desktop list-versions failed: ${e.message}`);
     return '';
@@ -161,29 +171,35 @@ function main() {
   const jarPath = path.join(TOOLS_DIR, 'morphe-desktop.jar');
   const resolvedVersions = fs.existsSync(path.join(TOOLS_DIR, 'supported-versions.json'))
     ? JSON.parse(fs.readFileSync(path.join(TOOLS_DIR, 'supported-versions.json'), 'utf8')) : {};
-  // Apps excluded upstream (unusable patch repo, or a package the
-  // upstream no longer lists) must not re-enter the matrix here.
-  let excludedApps = [];
-  if (process.env.EXCLUDED_APPS) {
-    try {
-      excludedApps = JSON.parse(process.env.EXCLUDED_APPS);
-    } catch (e) {
-      console.error(`::error::EXCLUDED_APPS env is not valid JSON: ${e.message}`);
-      process.exit(1);
-    }
-  }
-  if (excludedApps.length > 0) {
-    console.log(`::warning::Excluding ${excludedApps.length} app(s) from the matrix: ${excludedApps.join(', ')}`);
-  }
-  const matrix = buildMatrix(config, repoVersions, excludedApps).map((entry) => ({
-    ...entry, buildFingerprint: appFingerprint(config, patches, entry.appId, process.env.CLI_VERSION || '', pipeline), targetVersion: config.patch_repos[entry.appId].pin_version || resolvedVersions[entry.appId]?.[0] || '',
+  // Every app in this run uses the same release of each extra patch source.
+  const extraTags = resolveExtraTags(config);
+  let matrix = buildMatrix(config, repoVersions).map((entry) => ({
+    ...entry, extraTags: extraTags[entry.appId] || {}, buildFingerprint: appFingerprint(config, patches, entry.appId, process.env.CLI_VERSION || '', pipeline), targetVersion: config.patch_repos[entry.appId].pin_version || resolvedVersions[entry.appId]?.[0] || '',
   }));
 
-  // Manual trigger (workflow_dispatch): the workflow sets FORCE_BUILD so
-  // a manual run always patches + releases, regardless of whether the
-  // current APK version + patches tag already has a release. The
-  // existing release-tag is overwritten on publish. This restores the
-  // pre-check-existing-releases behaviour for `Run workflow`.
+  // Apps the compat probe dropped can't build on this CLI, forced or not.
+  // The file is written only after the probe has passed the run as a whole.
+  const compatFailedPath = path.join(TOOLS_DIR, 'compat-failed.json');
+  const compatFailed = fs.existsSync(compatFailedPath) ? JSON.parse(fs.readFileSync(compatFailedPath, 'utf8')) : [];
+  matrix = withoutCompatFailures(matrix, compatFailed);
+  setOutput('compat-failed', JSON.stringify(compatFailed));
+
+  // Manual run limited to named apps. After the compat filter, so a dropped
+  // app can't be built by naming it.
+  const selection = require('./only-apps').selectApps(matrix, process.env.ONLY_APPS);
+  if (selection) {
+    if (selection.unknown.length) console.log(`::warning::Not in config.json or dropped: ${selection.unknown.join(', ')}`);
+    console.log(`::notice::Building only: ${selection.matrix.map((e) => e.name).join(', ') || '(none)'}`);
+    setOutput('matrix-include', JSON.stringify(selection.matrix));
+    setOutput('skip-list', JSON.stringify(selection.skipList));
+    setOutput('should-build', String(selection.matrix.length > 0));
+    return;
+  }
+
+  // Manual trigger with the `force` box ticked: the workflow sets FORCE_BUILD
+  // so the run patches + releases even when the current APK version +
+  // patches tag already has a release. The existing release-tag is
+  // overwritten on publish.
   if (isTruthyEnv('FORCE_BUILD')) {
     console.log('::notice::FORCE_BUILD is set; building all apps without release-existence check.');
     for (const entry of matrix) {
@@ -213,7 +229,7 @@ function main() {
   const apkVersions = {};
   for (const entry of matrix) {
     const mppPath = path.join(TOOLS_DIR, `${entry.patchSlug}.mpp`);
-    apkVersions[entry.appId] = entry.targetVersion || resolveApkVersion(entry.appId, jarPath, mppPath, config);
+    apkVersions[entry.appId] = entry.targetVersion || resolveApkVersion(entry.appId, jarPath, mppPath, config, patches);
   }
 
   for (const entry of matrix) entry.targetVersion = apkVersions[entry.appId];
@@ -248,5 +264,5 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { decide, buildMatrix, resolveApkVersion, main, isTruthyEnv };
+module.exports = { decide, withoutCompatFailures, buildMatrix, resolveApkVersion, main, isTruthyEnv };
 

@@ -66,6 +66,20 @@ test.each([false, true])('preserves a moved false toggle regardless of config or
     .toEqual({ Telemetry: false });
 });
 
+test('a new patch starts at its `use` default when the list has no `default` (HushGram style)', () => {
+  const cfg = { patch_repos: { 'com.instagram.android': { repo: 'h/patches' } } };
+  const lists = { 'h/patches|v1': [
+    { name: 'Hide ads', use: true, compatiblePackages: [{ packageName: 'com.instagram.android' }] },
+    { name: 'Install next to Instagram', use: false, compatiblePackages: [{ packageName: 'com.instagram.android' }] },
+    { name: 'Both keys', default: true, use: false, compatiblePackages: [{ packageName: 'com.instagram.android' }] },
+    { name: 'Neither key', compatiblePackages: [{ packageName: 'com.instagram.android' }] },
+  ] };
+  const original = { 'h/patches': { 'com.instagram.android': { 'Hide ads': false } } };
+  expect(syncSelections(cfg, original, { 'h/patches': 'v1' }, lists)['h/patches']['com.instagram.android']).toEqual({
+    'Hide ads': false, 'Install next to Instagram': false, 'Both keys': true, 'Neither key': true,
+  });
+});
+
 test('syncs each app against its selected tag', () => {
   const lists = Object.fromEntries(['v1', 'v2', 'v3-dev.1'].map((tag) => [`a/patches|${tag}`, [
     { name: tag, compatiblePackages: Object.fromEntries(Object.keys(config.patch_repos).map((pkg) => [pkg, []])) },
@@ -85,6 +99,9 @@ test('fails closed on wrong packages, wrong versions and unreadable metadata', (
   expect(assertIdentity(identity, 'com.expected', '24.3')).toBe(identity);
   expect(() => assertIdentity(identity, 'com.other', '24.3')).toThrow('Wrong APK package');
   expect(() => assertIdentity(identity, 'com.expected', '24.4')).toThrow('Wrong APK version');
+  expect(() => assertIdentity(identity, 'com.expected', '24')).toThrow('Wrong APK version');
+  const labelled = parseIdentity("package: name='com.expected' versionCode='1' versionName='24.3-release-arm64-v8a'");
+  expect(assertIdentity(labelled, 'com.expected', '24.3')).toBe(labelled);
   expect(() => inspectIdentity('/file.apk', 'com.expected', '24.3', () => { throw new Error('unreadable'); }))
     .toThrow('unreadable');
 });
@@ -96,6 +113,13 @@ test('invalidates release identity on patch, CLI, architecture or pipeline chang
   expect(appFingerprint(config, patches, 'com.dev', 'v2', 'pipeline')).not.toBe(digest);
   expect(appFingerprint({ ...config, preferred_arch: 'x86_64' }, patches, 'com.dev', 'v1', 'pipeline')).not.toBe(digest);
   expect(appFingerprint(config, patches, 'com.dev', 'v1', 'changed')).not.toBe(digest);
+  const optedIn = appFingerprint({ ...config, honor_patch_opt_ins: true }, patches, 'com.dev', 'v1', 'pipeline');
+  expect(optedIn).not.toBe(digest);
+  expect(appFingerprint({ ...config, honor_patch_opt_ins: false }, patches, 'com.dev', 'v1', 'pipeline')).toBe(digest);
+  const { releaseIsCurrent: isCurrent } = require('../build-fingerprint');
+  const optInRelease = { body: `<!-- build-input:${digest} -->`, assets: ['App.apk', 'SHA256SUMS', 'build-inputs.json'].map((name) => ({ name })) };
+  expect(isCurrent(optInRelease, 'App', digest)).toBe(true);
+  expect(isCurrent(optInRelease, 'App', optedIn)).toBe(false);
   expect(fingerprint({ b: 2, a: 1 })).toBe(fingerprint({ a: 1, b: 2 }));
   const release = { body: `<!-- build-input:${digest} -->`, assets: ['app.apk', 'SHA256SUMS', 'build-inputs.json'].map((name) => ({ name })) };
   expect(releaseIsCurrent(release, 'app', digest)).toBe(true);
@@ -243,9 +267,13 @@ echo v2
     command('gh', 'node -e \'require("node:fs").appendFileSync(process.env.CALLS, JSON.stringify(process.argv.slice(1))+"\\n")\' "$@"');
     const result = spawnSync('bash', [path.join(root, '.github/scripts/pipeline/create_release.sh')], {
       encoding: 'utf8', env: environment({ CONFIG_FILE: configFile, APKS_DIR: apks,
-        CLI_VERSION: 'v1', CLI_BRANCH: 'main', REPO_VERSIONS: JSON.stringify(versions), CALLS: calls }),
+        CLI_VERSION: 'v1', CLI_BRANCH: 'main', REPO_VERSIONS: JSON.stringify(versions), CALLS: calls,
+        GITHUB_SHA: 'c'.repeat(40) }),
     });
     expect(result.status).toBe(0);
+    expect(JSON.parse(fs.readFileSync(path.join(apks, 'build-inputs.json'), 'utf8'))).toMatchObject({
+      cliVersion: 'v1', releaseTag: 'dev-app-v24.3-v3-dev.1', commit: 'c'.repeat(40),
+    });
     const commands = fs.readFileSync(calls, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     const uploads = commands.filter((args) => args[1] === 'upload');
     expect(uploads.map((args) => path.basename(args[3]))).toEqual([filename, 'SHA256SUMS', 'build-inputs.json']);
@@ -253,6 +281,21 @@ echo v2
     expect(commands.at(-1)[1]).toBe('edit');
     expect(commands.at(-1).at(-1)).toContain('<!-- build-input:');
     expect(fs.readFileSync(path.join(apks, 'SHA256SUMS'), 'utf8')).toContain(filename);
+  });
+
+  test('leaves the commit out of build-inputs.json when GITHUB_SHA is unset', () => {
+    const apks = path.join(dir, 'apks');
+    fs.mkdirSync(apks);
+    fs.writeFileSync(path.join(apks, 'dev-app-v24.3-v3-dev.1.apk'), 'signed fixture');
+    const configFile = path.join(dir, 'config.json');
+    fs.writeFileSync(configFile, JSON.stringify(config));
+    command('gh', 'exit 0');
+    const result = spawnSync('bash', [path.join(root, '.github/scripts/pipeline/create_release.sh')], {
+      encoding: 'utf8', env: environment({ CONFIG_FILE: configFile, APKS_DIR: apks,
+        CLI_VERSION: 'v1', CLI_BRANCH: 'main', REPO_VERSIONS: JSON.stringify(versions), GITHUB_SHA: '' }),
+    });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(fs.readFileSync(path.join(apks, 'build-inputs.json'), 'utf8'))).not.toHaveProperty('commit');
   });
 });
 
